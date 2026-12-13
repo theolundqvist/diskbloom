@@ -4,7 +4,7 @@ version = "0.8.1"
 edition = "2024"
 description = "Explore disk usage with a zoomable sunburst in your terminal or browser"
 repository = "https://github.com/theolundqvist/diskbloom"
-exclude = ["assets/"]
+exclude = ["assets/", "docs/"]
 
 [dependencies]
 base64 = "0.22"

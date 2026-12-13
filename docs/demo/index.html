@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0d1019">
+  <title>Sample disk · Diskbloom</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <link rel="icon" href="../media/mark.svg">
+  <meta name="description" content="Explore a sample disk in Diskbloom. All changes are simulated. Reload to restore the sample files.">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="studio.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-drive" viewBox="0 0 24 24"><rect x="3" y="12" width="18" height="8" rx="2.5"/><path d="m3.2 13.5 2.4-8A2 2 0 0 1 7.5 4h9a2 2 0 0 1 1.9 1.5l2.4 8M7 16h.1m3.4 0h.1"/></symbol>
+    <symbol id="i-find" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.2"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.3"/><path d="M9 9a3 3 0 1 1 4.5 2.6C12.2 12.4 12 12.8 12 14m0 3h.01"/></symbol>
+    <symbol id="i-left" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 20V4m-6 6 6-6 6 6"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" opacity=".7" d="M1.5 6A2.5 2.5 0 0 1 4 3.5h5a2 2 0 0 1 1.4.6L12 5.7h8A2.5 2.5 0 0 1 22.5 8v9H1.5Z"/><path fill="currentColor" stroke="none" d="M1.5 10.1A2.1 2.1 0 0 1 3.6 8h16.8a2.1 2.1 0 0 1 2.1 2.1v7.8a2.6 2.6 0 0 1-2.6 2.6H4.1a2.6 2.6 0 0 1-2.6-2.6Z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path fill="currentColor" fill-opacity=".14" d="M5 4.8A1.8 1.8 0 0 1 6.8 3H14l5 5v11.2a1.8 1.8 0 0 1-1.8 1.8H6.8A1.8 1.8 0 0 1 5 19.2Z"/><path d="M14 3v5h5M8.8 12.2h6.4m-6.4 3.6h4"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12.5" height="13" rx="2.5"/><path d="M15 5V4.5A1.5 1.5 0 0 0 13.5 3h-8A2.5 2.5 0 0 0 3 5.5v8A1.5 1.5 0 0 0 4.5 15H5"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m4.5 12 5 5 10-10"/></symbol>
+    <symbol id="i-tray" viewBox="0 0 24 24"><path d="M2.5 13.5 6 5.8a2 2 0 0 1 1.8-1.3h8.4A2 2 0 0 1 18 5.8l3.5 7.7V18a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 18Z"/><path d="M3 13h5.5l1.5 2h4l1.5-2H21"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.3"/><path d="M12 16.5v-5m0-4h.01"/></symbol>
+    <symbol id="i-open" viewBox="0 0 24 24"><path d="M19 5 5 19M7 5h12v12"/></symbol>
+  </svg>
+
+  <header class="topbar">
+    <div class="brand">◎ diskbloom</div>
+    <button class="disk" id="disk" title="Disk and scan details">
+      <span class="disk-name">Sample disk</span>
+      <span><span id="used">—</span> used</span>
+      <span id="capacity-bar" aria-hidden="true"></span>
+      <span class="free"><span id="free">—</span> free<span class="volume"> / <span id="capacity">—</span></span></span>
+    </button>
+    <button id="status" title="Scan details"><span id="progress">Sample disk</span></button>
+    <button class="icon-button" id="help" title="How to use Diskbloom (?)" aria-label="Help and shortcuts"><svg class="icon"><use href="#i-help"/></svg></button>
+  </header>
+
+  <main>
+    <section class="map" aria-label="Folder map">
+      <div class="toolbar">
+        <nav class="arrows" aria-label="History">
+          <button id="back" class="icon-button" aria-label="Back" title="Back" disabled><svg class="icon"><use href="#i-left"/></svg></button>
+          <button id="forward" class="icon-button" aria-label="Forward" title="Forward" disabled><svg class="icon"><use href="#i-right"/></svg></button>
+          <button id="up" class="icon-button" aria-label="Up one folder" title="Up one folder (Esc)" disabled><svg class="icon"><use href="#i-up"/></svg></button>
+        </nav>
+        <nav id="breadcrumbs" aria-label="Current folder"></nav>
+        <label class="picker" title="Number of rings on the map">
+          <span id="ring-label">4 rings</span><svg class="icon caret"><use href="#i-down"/></svg>
+          <select id="depth" aria-label="Map depth">
+            <option value="1">1 ring</option><option value="2">2 rings</option><option value="3">3 rings</option>
+            <option value="4" selected>4 rings</option><option value="5">5 rings</option><option value="6">6 rings</option>
+          </select>
+        </label>
+      </div>
+      <div class="plot" id="plot">
+        <canvas id="chart" role="img" aria-label="Storage by folder and file, largest first clockwise. Use the contents list for keyboard navigation."></canvas>
+        <button id="hub" hidden>
+          <span id="hub-name" class="truncate"></span><strong id="hub-size"></strong>
+          <span id="hub-up"><span>↑ Up</span></span>
+        </button>
+        <div id="hover" aria-hidden="true" hidden>
+          <strong id="hover-name" class="truncate"></strong>
+          <span id="hover-stats" class="truncate"></span>
+        </div>
+        <div id="loading" role="status"><span class="spinner"></span>Opening sample…</div>
+      </div>
+      <div class="caption" id="caption"></div>
+    </section>
+
+    <section class="panel" aria-label="Folder explorer">
+      <section id="timeline" aria-label="Filter by last edit" hidden>
+        <div class="age-heading">
+          <label for="days">Older than</label>
+          <label class="age-value"><input id="days" type="text" inputmode="numeric" enterkeyhint="done" autocomplete="off" spellcheck="false" aria-label="Older than, in days" aria-describedby="before"><span id="day-unit">days</span></label>
+          <span id="before"></span>
+        </div>
+        <div id="age-track">
+          <div id="age-bars"></div>
+          <input id="scrub" type="range" min="1" max="365" aria-label="Scrub age in days">
+        </div>
+        <div id="age-scale" aria-hidden="true">
+          <span>Today</span><span>90d</span><span>180d</span><span>270d</span><span>1yr+</span>
+        </div>
+        <div id="age-presets" role="group" aria-label="Age presets"></div>
+      </section>
+      <div class="inspector" id="inspector" hidden>
+        <div class="detail-heading">
+          <button id="inspect" title="View details (I)"><span id="detail-name" class="truncate"></span><svg class="icon info"><use href="#i-info"/></svg></button>
+          <button id="copy" class="icon-button" title="Copy path (y)" aria-label="Copy path" aria-keyshortcuts="Y"><svg class="icon"><use href="#i-copy"/></svg></button>
+          <button id="collect" class="action collect"><svg class="icon"><use href="#i-plus"/></svg><span>Collect</span></button>
+        </div>
+        <div class="metric"><strong id="detail-size"></strong><span id="share" class="truncate"></span></div>
+        <div id="metadata"></div>
+      </div>
+      <div class="list-heading">
+        <h1 class="truncate" id="heading">Contents</h1>
+        <div class="sorting">
+          <label class="picker" title="Sort by"><span id="sort-label">Size</span>
+            <select id="sort" aria-label="Sort by"><option value="size">Size</option><option value="name">Name</option><option value="files">Files</option><option value="modified">Modified</option></select>
+          </label>
+          <button class="icon-button" id="reverse" aria-label="Reverse sort order" title="Reverse sort order"><svg class="icon"><use href="#i-up"/></svg></button>
+        </div>
+      </div>
+      <div id="items" role="list" aria-labelledby="heading"></div>
+      <div id="empty" role="status" hidden></div>
+      <div id="pages" hidden>
+        <button id="previous" class="icon-button" title="Previous page" aria-label="Previous page"><svg class="icon"><use href="#i-left"/></svg></button>
+        <span id="range"></span>
+        <button id="next" class="icon-button" title="Next page" aria-label="Next page"><svg class="icon"><use href="#i-right"/></svg></button>
+      </div>
+      <div id="shelf">
+        <div id="cleanup" hidden>
+          <span id="cleanup-status" class="truncate" role="status"></span>
+          <button id="cleanup-details" aria-controls="cleanup-info" aria-expanded="false" hidden>Details</button>
+          <button id="cleanup-dismiss" class="icon-button" aria-label="Dismiss cleanup result" hidden><svg class="icon"><use href="#i-close"/></svg></button>
+          <div id="cleanup-info" class="path" tabindex="0" role="region" aria-label="Cleanup details" hidden></div>
+        </div>
+        <button id="range-status" aria-live="polite" aria-keyshortcuts="Backspace" hidden></button>
+        <button id="review" title="Review collector (C)" aria-keyshortcuts="C">
+          <strong>Collector</strong><span class="review-label"><kbd>C</kbd> Review</span>
+          <span id="collected-delta" aria-live="polite" hidden></span>
+          <span id="collected-count" hidden></span><span id="collected-size">Loading…</span>
+        </button>
+        <button id="delete" class="action danger" aria-keyshortcuts="D" hidden disabled><kbd>D</kbd> Delete</button>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <button class="shortcuts" id="shortcuts" aria-label="Keyboard shortcuts">
+      <span><kbd>↑↓</kbd> Move</span><span><kbd>↵</kbd> Open</span><span><kbd>Esc</kbd> Up</span>
+      <span><kbd>v</kbd> Select</span><span><kbd>Backspace</kbd> Collect</span><span><kbd>C</kbd> Review</span><span><kbd>?</kbd> Help</span>
+    </button>
+    <div id="age-commands" hidden>
+      <label class="picker"><kbd>↑↓</kbd> Presets<select id="age-preset" aria-label="Age preset"></select></label>
+      <span><kbd>←→</kbd> One day</span><span><kbd>0–9</kbd> Type days</span>
+      <button id="apply-age" aria-keyshortcuts="Enter F"><kbd>↵</kbd> Apply</button>
+      <button id="clear-age" aria-keyshortcuts="X"><kbd>x</kbd> Clear</button>
+      <button id="cancel-age" aria-keyshortcuts="Escape"><kbd>Esc</kbd> Cancel</button>
+    </div>
+    <div id="filters">
+      <div class="search-box" role="search">
+        <kbd>/</kbd>
+        <input id="search" type="search" placeholder="Find in folder" aria-label="Search files and folders in this folder" aria-keyshortcuts="/" maxlength="512" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search">
+        <button id="clear-search" class="icon-button" aria-label="Clear search" title="Clear search (Esc)"><svg class="icon"><use href="#i-close"/></svg></button>
+      </div>
+      <button id="filter" title="Filter by age (f)" aria-label="Filter by age" aria-controls="timeline" aria-expanded="false" aria-keyshortcuts="F" disabled><kbd>f</kbd> Filter</button>
+    </div>
+  </footer>
+
+  <template id="row">
+    <div class="row" role="listitem">
+      <button class="entry" tabindex="-1">
+        <svg class="icon"><use href="#i-folder"/></svg><span class="label"><span class="name truncate"></span></span>
+        <span class="bar"><span></span></span><span class="bytes"></span><span class="stat"></span>
+      </button>
+      <button class="icon-button collect" tabindex="-1"><svg class="icon"><use href="#i-plus"/></svg></button>
+    </div>
+  </template>
+
+  <dialog id="details" aria-labelledby="title">
+    <div class="dialog-head"><svg class="icon"><use href="#i-file"/></svg><h2 id="title"></h2><button class="icon-button close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></div>
+    <div class="dialog-body"><div class="path" id="path"></div><dl id="properties"></dl></div>
+    <div class="dialog-actions">
+      <button id="copy-item" class="action"><svg class="icon"><use href="#i-copy"/></svg>Copy path</button>
+      <button id="collect-item" class="action collect"><svg class="icon"><use href="#i-plus"/></svg><span>Collect</span></button>
+      <button id="open-item" class="action primary"></button>
+    </div>
+  </dialog>
+
+  <dialog id="collection" aria-labelledby="collector-title">
+    <div class="dialog-head"><svg class="icon"><use href="#i-tray"/></svg><h2 id="collector-title">Collector</h2><button class="icon-button close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></div>
+    <p id="summary" aria-live="polite"></p>
+    <div class="dialog-body" id="collected"></div>
+    <p class="note"><kbd>v</kbd> Select · <kbd>Backspace</kbd> Remove · Removing a mark keeps the file.</p>
+    <div class="dialog-actions">
+      <button class="action" id="clear" aria-keyshortcuts="X"><kbd>X</kbd> Clear list</button>
+      <button class="action" id="copy-all" aria-keyshortcuts="Shift+Y"><svg class="icon"><use href="#i-copy"/></svg>Copy paths</button>
+      <button class="action danger" id="delete-list" aria-keyshortcuts="D" disabled><kbd>D</kbd> Delete</button>
+    </div>
+  </dialog>
+
+  <dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-summary">
+    <div class="dialog-head">
+      <h2 id="delete-title">Delete from sample disk?</h2>
+      <p id="delete-summary"></p>
+    </div>
+    <div class="dialog-body" tabindex="0" role="region" aria-label="Paths to delete"><ul id="delete-paths"></ul></div>
+    <div id="delete-form">
+      <button type="button" class="action close" id="cancel-delete" aria-keyshortcuts="Escape"><kbd>Esc</kbd> Cancel</button>
+      <p id="countdown" role="timer" hidden></p>
+      <button type="button" class="action danger" id="start-delete" aria-keyshortcuts="Enter" disabled>Delete in 3s</button>
+    </div>
+  </dialog>
+
+  <dialog id="scan" aria-labelledby="scan-title">
+    <div class="dialog-head"><svg class="icon"><use href="#i-drive"/></svg><h2 id="scan-title">Sample disk</h2><button class="icon-button close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></div>
+    <div class="dialog-body"><div class="path" id="scan-root"></div><dl id="scan-stats"></dl></div>
+    <p class="note">This sample lives in this page only. Reload to restore it. Sizes show allocated space, counting shared hard links once. Small entries may only appear in the list.</p>
+  </dialog>
+
+  <dialog id="guide" aria-labelledby="guide-title">
+    <div class="dialog-head"><svg class="icon"><use href="#i-help"/></svg><h2 id="guide-title">Exploring the sample disk</h2><button class="icon-button close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></div>
+    <div class="dialog-body">
+      <p>This demo uses sample files only. Cleanup is simulated. Reload to restore everything.</p>
+      <p>The inner ring shows this folder’s contents by size. Each outer ring goes one level deeper. Gaps can be files ending a branch, small entries or space allocated to the folder itself.</p>
+      <p>Hover to inspect. Click a folder to zoom in, or the center to go up. Right-click a segment or row for details. Shift-click to collect it for review.</p>
+      <p>Press <kbd>f</kbd> or choose Filter to preview items last edited more than a number of days ago. Drag across the timeline, type days or choose a preset. The brighter bars show older space; the last bar includes everything over a year old.</p>
+      <p>The map counts only matches, grouping whole folders when all their contents are old enough. Search to narrow by name. After applying, <kbd>Esc</kbd> clears the name first, then the age filter.</p>
+      <dl class="keys">
+        <dt>Move</dt><dd><kbd>↑</kbd> <kbd>↓</kbd> or <kbd>k</kbd> <kbd>j</kbd></dd>
+        <dt>First / last result</dt><dd><kbd>gg</kbd> <kbd>G</kbd></dd>
+        <dt>Half a screen down / up</dt><dd><kbd>Ctrl+D</kbd> <kbd>Ctrl+U</kbd></dd>
+        <dt>Previous / next page</dt><dd><kbd>PageUp</kbd> <kbd>PageDown</kbd></dd>
+        <dt>Select a range</dt><dd><kbd>v</kbd> then move, or <kbd>Shift</kbd> + <kbd>↑</kbd> <kbd>↓</kbd></dd>
+        <dt>Cancel selection</dt><dd><kbd>Esc</kbd> or <kbd>v</kbd></dd>
+        <dt>Open</dt><dd><kbd>Enter</kbd> or <kbd>→</kbd></dd>
+        <dt>Parent folder</dt><dd><kbd>Esc</kbd> or <kbd>←</kbd></dd>
+        <dt>First / last on page</dt><dd><kbd>Home</kbd> <kbd>End</kbd></dd>
+        <dt>Fewer / more rings</dt><dd><kbd>−</kbd> <kbd>+</kbd></dd>
+        <dt>Search this folder</dt><dd><kbd>/</kbd></dd>
+        <dt>Filter by age</dt><dd><kbd>f</kbd></dd>
+        <dt>Preset / one day</dt><dd><kbd>↑↓</kbd> or <kbd>kj</kbd> / <kbd>←→</kbd> or <kbd>hl</kbd></dd>
+        <dt>Type / edit days</dt><dd><kbd>0–9</kbd> / <kbd>Backspace</kbd></dd>
+        <dt>Apply / clear / cancel filter</dt><dd><kbd>Enter</kbd> or <kbd>f</kbd> / <kbd>x</kbd> / <kbd>Esc</kbd></dd>
+        <dt>Item details</dt><dd><kbd>I</kbd></dd>
+        <dt>Show parent in Diskbloom</dt><dd><kbd>p</kbd></dd>
+        <dt>Copy path / collector paths</dt><dd><kbd>y</kbd> <kbd>Y</kbd></dd>
+        <dt>Collect · remove in review</dt><dd><kbd>Backspace</kbd></dd>
+        <dt>Review collector</dt><dd><kbd>C</kbd></dd>
+        <dt>Clear list in review · keep files</dt><dd><kbd>X</kbd></dd>
+        <dt>Review sample deletion</dt><dd><kbd>D</kbd></dd>
+        <dt>Start 3-second countdown</dt><dd><kbd>Enter</kbd></dd>
+        <dt>Cancel countdown</dt><dd><kbd>Esc</kbd></dd>
+        <dt>Clear search / close</dt><dd><kbd>Esc</kbd></dd>
+      </dl>
+    </div>
+  </dialog>
+
+  <dialog id="manual" aria-labelledby="manual-title">
+    <div class="dialog-head"><h2 id="manual-title">Select and copy paths</h2><button class="icon-button close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></div>
+    <textarea id="paths" readonly aria-label="Paths"></textarea>
+  </dialog>
+  <div id="toast" role="status" popover="manual"></div>
+  <noscript>Diskbloom needs JavaScript to display the sample disk.</noscript>
+</body>
+</html>

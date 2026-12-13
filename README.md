@@ -2,6 +2,8 @@
 
 See where your disk space went. Explore the same folders in a **native terminal UI** or a **local browser**, with one Rust binary for Linux and macOS.
 
+[Try Diskbloom in your browser](https://theolundqvist.github.io/diskbloom/) with a sample disk. Changes are simulated and reset when you reload.
+
 Hover over a ring to see a file or folder’s size and share of its parent. Click any visible folder, even several rings out, to jump straight to it. Click the center to go back up.
 
 ![Diskbloom in a browser: exploring a project and collecting a range of folders](assets/zoom.gif)
