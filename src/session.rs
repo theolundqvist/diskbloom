@@ -74,7 +74,8 @@ fn private_dir() -> io::Result<PathBuf> {
 
 fn endpoint(dir: &Path, root: &Path, id: (u64, u64)) -> PathBuf {
     let mut key = DefaultHasher::new();
-    (env!("CARGO_PKG_VERSION"), root, id).hash(&mut key);
+    const INDEX_PROTOCOL: &str = "0.3.0";
+    (INDEX_PROTOCOL, root, id).hash(&mut key);
     dir.join(format!("{:016x}.sock", key.finish()))
 }
 

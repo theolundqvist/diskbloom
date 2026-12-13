@@ -8,11 +8,11 @@ mod web;
 mod tests;
 
 use model::Query;
-use serde::Serialize;
+use serde_json::Value;
 use session::{Session, State};
 use std::env;
 use std::ffi::OsString;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -53,10 +53,11 @@ enum Mode {
     Index,
 }
 
-fn json(value: impl Serialize) -> io::Result<()> {
-    serde_json::to_writer(io::stdout().lock(), &value)?;
-    println!();
-    Ok(())
+fn json(value: Value) -> io::Result<()> {
+    match writeln!(io::stdout().lock(), "{value}") {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
 }
 
 fn agent(root: &Path, mode: Mode, q: Query, fresh: bool) -> io::Result<()> {
