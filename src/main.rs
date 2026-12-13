@@ -1,39 +1,143 @@
 mod model;
 mod scan;
+mod session;
 mod tui;
 mod web;
 
 #[cfg(test)]
 mod tests;
 
-use scan::Scan;
+use model::Query;
+use serde::Serialize;
+use session::{Session, State};
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, IsTerminal};
-use std::path::PathBuf;
+use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
-const HELP: &str = "Diskbloom — explore disk usage without modifying files
+const HELP: &str = "Diskbloom — explore allocated disk usage without modifying files
 
-Usage: diskbloom [OPTIONS] [DIRECTORY]
+Usage: diskbloom [--fresh] [DIRECTORY]
+       diskbloom --web [--port PORT] [--fresh] [DIRECTORY]
+       diskbloom inspect [DIRECTORY] [OPTIONS]
+       diskbloom search TEXT [DIRECTORY] [OPTIONS]
+       diskbloom status [DIRECTORY]
+       diskbloom index [DIRECTORY]
 
-  (default)       Explore in the terminal, starting in the current directory
+  inspect         JSON: direct children, largest first
+  search          JSON: recursive name matches in this directory
+  status          JSON: index freshness and coverage; never starts a scan
+  index           Keep the index in memory until Ctrl-C
+  --limit N       Page size, 1–500 (default 50)
+  --offset N      Skip N sorted results
+  --sort FIELD    size, name, modified or files; prefix with - to reverse
+  --fresh         Request a complete new scan instead of a cached result
   --web           Serve the explorer on IPv4 loopback; press Ctrl-C to stop
   --port PORT     Choose the web port (default: an available port)
   -h, --help      Show this help
   -V, --version   Show the version
 
-Examples:
-  diskbloom ~/Downloads
-  diskbloom --web --port 8080 .";
+The default directory is the current folder. Use -- before a literal directory name.
+Inspect and search wait for a complete index. Times are Unix seconds unless marked ms.";
 
-fn run() -> Result<(), String> {
-    let mut args = env::args_os().skip(1);
-    let mut directory = None::<OsString>;
-    let mut web = false;
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Terminal,
+    Web,
+    Inspect,
+    Search,
+    Status,
+    Index,
+}
+
+fn json(value: impl Serialize) -> io::Result<()> {
+    serde_json::to_writer(io::stdout().lock(), &value)?;
+    println!();
+    Ok(())
+}
+
+fn agent(root: &Path, mode: Mode, q: Query, fresh: bool) -> io::Result<()> {
+    let Some(mut session) = Session::open(root, mode != Mode::Status, fresh)? else {
+        return json(serde_json::json!({"state":"not_indexed", "complete":false}));
+    };
+    let mut state = session.status()?;
+    if mode == Mode::Index {
+        println!(
+            "Diskbloom  {}  ·  Press Ctrl-C to release the index",
+            root.display()
+        );
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+            session.latest()?;
+        }
+    }
+    if mode != Mode::Status {
+        while state == State::Scanning || (fresh && state == State::Refreshing) {
+            std::thread::sleep(Duration::from_millis(40));
+            state = session.status()?;
+        }
+        if state == State::Updated {
+            state = session.latest()?;
+        }
+    }
+    let view = session
+        .view(&q)?
+        .ok_or_else(|| io::Error::other("missing root"))?;
+    let mut data = serde_json::json!({
+        "state": state, "complete": !view.scanning, "started_at": view.started_at,
+        "elapsed_ms": view.elapsed_ms, "scanned": view.scanned, "errors": view.current.errors,
+        "indexed_from": view.indexed_from, "current": view.current,
+        "capacity": view.capacity, "available": view.available,
+    });
+    if mode != Mode::Status {
+        data["total"] = view.total.into();
+        data["offset"] = q.offset.into();
+        data["items"] = serde_json::to_value(view.items)?;
+    }
+    json(data)
+}
+
+fn run(args: Vec<OsString>) -> Result<(), String> {
+    let mut args = args.into_iter().peekable();
+    let mode = match args.peek().and_then(|s| s.to_str()) {
+        Some("inspect") => Mode::Inspect,
+        Some("search") => Mode::Search,
+        Some("status") => Mode::Status,
+        Some("index") => Mode::Index,
+        Some("--worker") => {
+            args.next();
+            let root = args.next().ok_or("missing worker root")?;
+            let fd = io::stdin()
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|e| e.to_string())?;
+            return session::worker(root.into(), fd.into()).map_err(|e| e.to_string());
+        }
+        _ => Mode::Terminal,
+    };
+    if mode != Mode::Terminal {
+        args.next();
+    }
+    let mut q = Query {
+        depth: 1,
+        limit: 50,
+        ..Query::default()
+    };
+    let mut mode = mode;
+    let mut directory = None;
+    let mut fresh = false;
     let mut port = None;
     let mut options = true;
+    let listing = matches!(mode, Mode::Inspect | Mode::Search);
     while let Some(arg) = args.next() {
+        let mut value = || {
+            args.next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or_else(|| format!("{} requires a value", arg.to_string_lossy()))
+        };
         match arg.to_str().filter(|_| options) {
             Some("-h" | "--help") => {
                 println!("{HELP}");
@@ -44,22 +148,42 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             Some("--") => options = false,
-            Some("--web") => web = true,
+            Some("--web") if mode == Mode::Terminal => mode = Mode::Web,
             Some("--port") => {
                 port = Some(
-                    args.next()
-                        .and_then(|v| v.to_str()?.parse::<u16>().ok())
-                        .ok_or("--port requires a number from 0 to 65535")?,
-                );
+                    value()?
+                        .parse::<u16>()
+                        .map_err(|_| "--port requires a number from 0 to 65535")?,
+                )
             }
+            Some("--fresh") if mode != Mode::Status => fresh = true,
+            Some("--limit") if listing => {
+                q.limit = value()?.parse().map_err(|_| "invalid limit")?
+            }
+            Some("--offset") if listing => {
+                q.offset = value()?.parse().map_err(|_| "invalid offset")?
+            }
+            Some("--sort") if listing => q.sort = value()?,
             Some(s) if s.starts_with('-') => {
                 return Err(format!("unknown option {s:?}; see --help"));
+            }
+            _ if mode == Mode::Search && q.search.is_empty() => {
+                q.search = arg.into_string().map_err(|_| "search needs UTF-8 text")?;
+                if q.search.is_empty() {
+                    return Err("search needs text".into());
+                }
             }
             _ if directory.is_some() => return Err("specify only one directory".into()),
             _ => directory = Some(arg),
         }
     }
-    if !web && port.is_some() {
+    if mode == Mode::Search && q.search.is_empty() {
+        return Err("search needs text".into());
+    }
+    if !q.valid() {
+        return Err("invalid page size, offset or sort; see --help".into());
+    }
+    if mode != Mode::Web && port.is_some() {
         return Err("use --port with --web".into());
     }
     let input = PathBuf::from(directory.unwrap_or_else(|| OsString::from(".")));
@@ -69,25 +193,46 @@ fn run() -> Result<(), String> {
     if !root.is_dir() {
         return Err(format!("{input:?} is not a directory"));
     }
-    if !web && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+    if mode == Mode::Terminal && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
         return Err(
-            "the interactive view needs a terminal; use --web for a browser instead".into(),
+            "the interactive view needs a terminal; use inspect for JSON or --web for a browser"
+                .into(),
         );
     }
-    let scan = Scan::start(root).map_err(|e| e.to_string())?;
-    if web {
+    if !matches!(mode, Mode::Terminal | Mode::Web) {
+        return agent(&root, mode, q, fresh).map_err(|e| e.to_string());
+    }
+    let mut scan = Session::open(&root, true, fresh)
+        .map_err(|e| e.to_string())?
+        .unwrap();
+    if mode == Mode::Web {
+        if fresh {
+            while scan.status().map_err(|e| e.to_string())? == State::Refreshing {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            scan.latest().map_err(|e| e.to_string())?;
+        }
         web::serve(scan, port.unwrap_or(0))
     } else {
-        tui::run(&scan)
+        tui::run(&mut scan)
     }
     .map_err(|e| e.to_string())
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let machine = args
+        .first()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| matches!(s, "inspect" | "search" | "status"));
+    match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("diskbloom: {error}");
+            if machine {
+                eprintln!("{}", serde_json::json!({"error": error}));
+            } else {
+                eprintln!("diskbloom: {error}");
+            }
             ExitCode::FAILURE
         }
     }

@@ -1,4 +1,4 @@
-use crate::{model::Query, scan::Scan};
+use crate::{model::Query, session::Session};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Cursor};
 use std::net::Ipv4Addr;
@@ -61,7 +61,7 @@ fn collection(query: &str) -> Option<Vec<u32>> {
     (ids.len() <= 500).then_some(ids)
 }
 
-fn handle(request: Request, scan: &Scan, hosts: &[String; 2]) -> io::Result<()> {
+fn handle(request: Request, scan: &mut Session, hosts: &[String; 2]) -> io::Result<()> {
     let get = |key| {
         request
             .headers()
@@ -109,36 +109,29 @@ fn handle(request: Request, scan: &Scan, hosts: &[String; 2]) -> io::Result<()> 
             let Ok(q) = serde_urlencoded::from_str::<Query>(query) else {
                 return fail(request, 400, "Invalid query");
             };
-            if !(1..=500).contains(&q.limit)
-                || !(1..=6).contains(&q.depth)
-                || !matches!(
-                    q.sort.strip_prefix('-').unwrap_or(&q.sort),
-                    "size" | "name" | "modified" | "files"
-                )
-                || q.offset > u32::MAX as usize
-            {
+            if !q.valid() {
                 return fail(request, 400, "Invalid page, depth or sort");
             }
-            match scan.view(&q) {
+            match scan.view(&q)? {
                 Some(view) => json(request, &view),
                 None => fail(request, 404, "Unknown directory"),
             }
         }
         "/api/collect" => match collection(query) {
-            Some(ids) => json(request, &scan.collect(&ids)),
+            Some(ids) => json(request, &scan.collect(ids)?),
             None => fail(request, 400, "Expected up to 500 item IDs"),
         },
         _ => fail(request, 404, "Not found"),
     }
 }
 
-pub fn serve(scan: Scan, port: u16) -> io::Result<()> {
+pub fn serve(mut scan: Session, port: u16) -> io::Result<()> {
     let server = Server::http((Ipv4Addr::LOCALHOST, port)).map_err(io::Error::other)?;
     let addr = server.server_addr().to_ip().unwrap();
     let hosts = [addr.to_string(), format!("localhost:{}", addr.port())];
     println!("Diskbloom  http://{addr}/  ·  Press Ctrl-C to stop");
     for request in server.incoming_requests() {
-        if let Err(e) = handle(request, &scan, &hosts)
+        if let Err(e) = handle(request, &mut scan, &hosts)
             && !matches!(
                 e.kind(),
                 io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset

@@ -5,10 +5,11 @@ mod walk;
 use crate::model::{Entry, Query, View};
 use std::collections::HashSet;
 use std::fmt::Write;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -17,6 +18,8 @@ pub struct Scan {
     shared: Arc<Shared>,
     cache: Mutex<query::Cache>,
     started: Instant,
+    started_at: u64,
+    mount: os::Mount,
     capacity: u64,
     available: u64,
 }
@@ -26,11 +29,21 @@ struct Shared {
     cancelled: AtomicBool,
 }
 
+pub fn identity(path: &Path) -> io::Result<(u64, u64)> {
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let meta = os::stat(libc::AT_FDCWD, &path)?;
+    let mut hash = DefaultHasher::new();
+    meta.mount.hash(&mut hash);
+    Ok((hash.finish(), meta.inode))
+}
+
 impl Scan {
     pub fn start(root: PathBuf) -> io::Result<Self> {
         let started = Instant::now();
+        let started_at = crate::session::unix_time();
         let fd = os::open_root(&root)?;
         let meta = os::metadata(&fd)?;
+        let mount = meta.mount;
         let (capacity, available) = os::space(&fd)?;
         let mut index = Index {
             root: display(root.as_os_str().as_bytes()),
@@ -53,9 +66,76 @@ impl Scan {
             shared,
             cache: Mutex::default(),
             started,
+            started_at,
+            mount,
             capacity,
             available,
         })
+    }
+
+    pub fn complete(&self) -> bool {
+        self.shared.index.read().unwrap().elapsed.is_some()
+    }
+
+    pub fn scope(&self, relative: &[u8], identity: (u64, u64)) -> Option<u32> {
+        let mut hash = DefaultHasher::new();
+        self.mount.hash(&mut hash);
+        if hash.finish() != identity.0 {
+            return None;
+        }
+        let index = self.shared.index.read().unwrap();
+        let mut id = 0;
+        if !relative.is_empty() {
+            for name in relative.split(|c| *c == b'/') {
+                id = index
+                    .folder(id)?
+                    .children()
+                    .find(|&child| index.name(child) == name)?;
+            }
+        }
+        (index.folder(id)?.inode == identity.1).then_some(id)
+    }
+
+    pub fn scoped_view(&self, scope: u32, q: &mut Query) -> Option<View> {
+        if scope == 0 {
+            return self.view(q);
+        }
+        if q.id == 0 {
+            q.id = scope;
+        } else if !self.shared.index.read().unwrap().under(q.id, scope) {
+            return None;
+        }
+        let mut view = self.view(q)?;
+        if let Some(i) = view.ancestors.iter().position(|e| e.id == scope) {
+            view.ancestors.drain(..i);
+        } else {
+            view.ancestors.clear();
+        }
+        let root = view.ancestors.first_mut().unwrap_or(&mut view.current);
+        root.id = 0;
+        view.scanned = root.files + root.dirs;
+        Some(view)
+    }
+
+    pub fn scoped_collect(&self, scope: u32, ids: &mut Vec<u32>) -> Vec<Entry> {
+        if scope == 0 {
+            return self.collect(ids);
+        }
+        let index = self.shared.index.read().unwrap();
+        ids.retain_mut(|id| {
+            if *id == 0 {
+                *id = scope;
+            }
+            index.under(*id, scope)
+        });
+        drop(index);
+        let mut entries = self.collect(ids);
+        for entry in &mut entries {
+            if entry.id == scope {
+                entry.id = 0;
+            }
+        }
+        entries
     }
 
     pub fn view(&self, q: &Query) -> Option<View> {
@@ -80,6 +160,8 @@ impl Scan {
         let mut view = View {
             current,
             ancestors,
+            started_at: self.started_at,
+            indexed_from: index.root.clone(),
             scanning: index.elapsed.is_none(),
             scanned: u64::from(index.len - 1),
             capacity: self.capacity,
@@ -161,6 +243,7 @@ struct Node {
 #[derive(Clone, Default)]
 struct Folder {
     inode: u64,
+    modified: u64,
     bytes: u64,
     errors: u64,
     first: Range<u32>,
@@ -196,6 +279,21 @@ impl Folder {
 }
 
 impl Index {
+    fn under(&self, mut id: u32, scope: u32) -> bool {
+        if id >= self.len {
+            return false;
+        }
+        while id > scope {
+            id = self.node(id).parent;
+        }
+        id == scope
+    }
+
+    fn modified(&self, id: u32) -> u64 {
+        self.folder(id)
+            .map_or_else(|| self.node(id).modified, |d| d.modified)
+    }
+
     fn push(&mut self, parent: u32, name: &[u8], meta: &os::Metadata) {
         let mut folder = FILE;
         if meta.dir {
@@ -205,6 +303,7 @@ impl Index {
             }
             Arc::make_mut(self.folders.last_mut().unwrap()).push(Folder {
                 inode: meta.inode,
+                modified: meta.modified,
                 bytes: meta.bytes,
                 ..Folder::default()
             });
@@ -276,7 +375,7 @@ impl Index {
             bytes: self.bytes(id),
             files: folder.map_or(0, |f| u64::from(f.files)),
             dirs: folder.map_or(0, |f| u64::from(f.dirs)),
-            modified: self.node(id).modified,
+            modified: self.modified(id),
             errors: folder.map_or(0, |f| f.errors),
             children: Vec::new(),
         }

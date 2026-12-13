@@ -143,9 +143,9 @@ impl Layout {
             y + if spacious {
                 10
             } else if h >= 25 {
-                6
+                7
             } else {
-                5
+                6
             }
         } else {
             top + 2 + usize::from(h >= 15)
@@ -236,14 +236,23 @@ impl Layout {
             let spin = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
             let glyph = spin[(v.elapsed_ms / 150) as usize % spin.len()];
             format!("{glyph} Scanning  {} items", number(v.scanned))
-        } else if errors != 0 {
-            format!("! {} skipped", number(errors))
-        } else if v.capacity == 0 {
-            format!("{} scanned", number(v.scanned))
-        } else if room >= 58 {
-            format!("{free} free  /  {cap}")
         } else {
-            format!("{free} free")
+            let stamp = timestamp(v.started_at);
+            let status = match app.state {
+                super::State::Refreshing => "Refreshing",
+                super::State::Updated => "R: load update",
+                _ => "Indexed",
+            };
+            let mut label = format!("{status}  {stamp}");
+            if errors > 0 {
+                label.push_str(&format!("  ·  {} skipped", number(errors)));
+            } else if room >= 53 && v.capacity > 0 {
+                label.push_str(&format!("  ·  {free} free"));
+                if room >= 84 {
+                    label.push_str(&format!(" / {cap}"));
+                }
+            }
+            label
         };
         let color = if v.scanning {
             MINT
@@ -360,9 +369,10 @@ impl Layout {
         out: &mut Vec<u8>,
     ) -> io::Result<()> {
         let inset = 1 + usize::from(self.spacious && app.pixels);
+        let compact = !app.pixels && self.list.is_some();
         let rect = Rect {
             y: area.y + inset,
-            h: area.h - inset * 2,
+            h: area.h - inset * 2 + usize::from(compact),
             ..area
         };
         let scale = if app.pixels {
@@ -415,6 +425,9 @@ impl Layout {
             c.center(area.x, middle + 1, area.w, up, up_color, false);
             zones.add(area.x, middle + 1, area.w, Hit::Up);
         }
+        if compact {
+            return Ok(());
+        }
         let mut path = trail(current, entry);
         if self.list.is_none() {
             path.push_str(&format!(
@@ -466,7 +479,7 @@ impl Layout {
                 count(entry.files, "file")
             )
         } else {
-            format!("File  ·  {}", modified(entry.modified))
+            "File".to_owned()
         };
         if entry.errors != 0 {
             desc = format!("{} skipped  ·  {desc}", number(entry.errors));
@@ -486,7 +499,15 @@ impl Layout {
             &desc,
             if entry.errors > 0 { GOLD } else { SUB },
         );
-        c.line(x, y + step * 3, area.w);
+        let edited = timestamp(entry.modified);
+        let row = y + step * 2 + 1;
+        if area.w >= 30 {
+            c.text(x, row, 11, "Last edited", SUB);
+            c.right(end, row, area.w - 12, &edited, INK);
+        } else {
+            c.text(x, row, area.w, &edited, INK);
+        }
+        c.line(x, row + 1, area.w);
     }
 
     fn list_head(&self, app: &App, c: &mut Canvas, zones: &mut Zones, area: Rect) {
@@ -504,13 +525,7 @@ impl Layout {
             );
             if self.first >= self.top + 4 {
                 let y = self.top + if self.spacious { 2 } else { 1 };
-                c.text(
-                    x,
-                    y,
-                    area.w,
-                    "Review only  ·  Nested paths count once  ·  No files are changed",
-                    SUB,
-                );
+                c.text(x, y, area.w, "Selected, not deleted", SUB);
             }
             c.line(x, self.first - 1, area.w);
             return;
@@ -580,7 +595,7 @@ impl Layout {
         let n = app.count();
         if n == 0 {
             let msg = if app.review {
-                "Space collects a file or folder"
+                "Backspace adds an item"
             } else if !app.here.query.search.is_empty() {
                 "No matches in this folder"
             } else if app.view.scanning {
@@ -792,7 +807,7 @@ impl Layout {
                 ("Esc", "Close", Esc),
                 ("p", "Parent", Char('p')),
                 ("y", "Copy path", Char('y')),
-                ("Space", "Collect", Char(' ')),
+                ("Backspace", "Collect", Backspace),
             ],
             None if app.editing.is_some() => &[
                 ("↵", "Keep", Enter),
@@ -803,7 +818,7 @@ impl Layout {
             None if app.review => &[
                 ("Esc", "Back", Esc),
                 ("↵", "Open", Enter),
-                ("Space", "Remove", Char(' ')),
+                ("Backspace", "Remove", Backspace),
                 ("Y", "Copy paths", Char('Y')),
                 ("C", "Clear", Char('C')),
             ],
@@ -812,18 +827,19 @@ impl Layout {
                 ("←", "Inner", Left),
                 ("→", "Outer", Right),
                 ("Tab", "List", Tab),
-                ("Space", "Collect", Char(' ')),
+                ("Backspace", "Collect", Backspace),
                 ("i", "Details", Char('i')),
                 ("?", "Help", Char('?')),
                 ("q", "Quit", Char('q')),
             ],
             None => &[
                 ("↵", "Open", Enter),
-                ("←", "Up", Left),
+                ("Esc", "Up", Esc),
                 ("/", "Find", Char('/')),
-                ("Space", "Collect", Char(' ')),
+                ("Backspace", "Collect", Backspace),
                 ("c", "Review", Char('c')),
                 ("s", "Sort", Char('s')),
+                ("R", "Refresh", Char('R')),
                 ("v", "View", Char('v')),
                 ("?", "Help", Char('?')),
                 ("q", "Quit", Char('q')),
@@ -897,7 +913,7 @@ impl Layout {
                         ),
                     ));
                 }
-                lines.push(("Modified", modified(entry.modified)));
+                lines.push(("Last edited", timestamp(entry.modified)));
                 if entry.id == app.view.current.id {
                     let state = if app.view.scanning {
                         "Scanning"
@@ -1015,7 +1031,7 @@ fn percent(value: u64, total: u64) -> String {
     }
 }
 
-fn bytes(value: u64) -> String {
+pub(super) fn bytes(value: u64) -> String {
     let mut size = value as f64;
     for unit in ["B", "KB", "MB", "GB", "TB", "PB", "EB"] {
         if size < 999.5 {
@@ -1044,6 +1060,12 @@ fn count(n: u64, thing: &str) -> String {
 }
 
 fn modified(seconds: u64) -> String {
+    let mut stamp = timestamp(seconds);
+    stamp.truncate(10);
+    stamp
+}
+
+fn timestamp(seconds: u64) -> String {
     if seconds == 0 {
         return "Unknown".into();
     }
@@ -1056,10 +1078,12 @@ fn modified(seconds: u64) -> String {
     }
     let tm = unsafe { tm.assume_init() };
     format!(
-        "{:04}-{:02}-{:02}",
+        "{:04}-{:02}-{:02} {:02}:{:02}",
         1900 + tm.tm_year,
         tm.tm_mon + 1,
-        tm.tm_mday
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min
     )
 }
 
@@ -1083,13 +1107,14 @@ const HELP: &[(&str, &str)] = &[
     ("+  −", "Show more / fewer rings (1–6)"),
     ("v", "Split · list · chart"),
     ("/", "Find names in this subtree · Enter keeps the results"),
-    ("Esc", "Clear search, leave rings, or close a panel"),
+    ("Esc", "Go up · clear search or close a panel first"),
+    ("R", "Refresh index · load a completed update"),
     (
         "s  r",
         "Sort by size, name, modified, files · reverse order",
     ),
     ("i  I  p", "Details · current folder · containing folder"),
-    ("Space", "Collect or uncollect · right-click also works"),
+    ("Backspace", "Add to collector · remove in review"),
     ("c  C", "Review paths · clear the collector while reviewing"),
     (
         "y  Y",

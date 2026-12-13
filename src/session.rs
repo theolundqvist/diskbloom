@@ -1,0 +1,335 @@
+use crate::model::{Entry, Query, View};
+use crate::scan::{Scan, identity};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::fs::{self, DirBuilder, File};
+use std::hash::{Hash, Hasher};
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_AGE: Duration = Duration::from_secs(900);
+const IDLE: Duration = Duration::from_secs(3600);
+
+#[derive(Serialize, Deserialize)]
+enum Request {
+    Open {
+        relative: Vec<u8>,
+        identity: (u64, u64),
+    },
+    View(Query),
+    Collect(Vec<u32>),
+    Refresh,
+    Status,
+    Latest,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Scanning,
+    Ready,
+    Refreshing,
+    Updated,
+}
+
+fn send(stream: &mut UnixStream, data: &impl Serialize) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(data)?;
+    bytes.push(b'\n');
+    stream.write_all(&bytes)
+}
+
+fn receive<T: DeserializeOwned>(input: &mut BufReader<UnixStream>) -> io::Result<T> {
+    let mut bytes = Vec::new();
+    if input.read_until(b'\n', &mut bytes)? == 0 {
+        return Err(io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "index disconnected",
+        ));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn private_dir() -> io::Result<PathBuf> {
+    let uid = unsafe { libc::geteuid() };
+    let dir = PathBuf::from(format!("/tmp/diskbloom-{uid}"));
+    match DirBuilder::new().mode(0o700).create(&dir) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other("unsafe index socket directory"));
+    }
+    Ok(dir)
+}
+
+fn endpoint(dir: &Path, root: &Path, id: (u64, u64)) -> PathBuf {
+    let mut key = DefaultHasher::new();
+    (env!("CARGO_PKG_VERSION"), root, id).hash(&mut key);
+    dir.join(format!("{:016x}.sock", key.finish()))
+}
+
+pub struct Session(BufReader<UnixStream>);
+
+impl Session {
+    pub fn open(root: &Path, start: bool, fresh: bool) -> io::Result<Option<Self>> {
+        let dir = private_dir()?;
+        let lock = File::open(&dir)?;
+        lock.lock()?;
+        let id = identity(root)?;
+        for path in root.ancestors() {
+            if fresh && root != path {
+                break;
+            }
+            let path_id = if path == root { id } else { identity(path)? };
+            if path_id.0 != id.0 {
+                break;
+            }
+            let socket = endpoint(&dir, path, path_id);
+            let stream = match UnixStream::connect(&socket) {
+                Ok(stream) => stream,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                    fs::remove_file(socket)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let mut session = Self(BufReader::new(stream));
+            let relative = root
+                .strip_prefix(path)
+                .unwrap()
+                .as_os_str()
+                .as_bytes()
+                .to_vec();
+            if session.call::<bool>(Request::Open {
+                relative,
+                identity: id,
+            })? {
+                drop(lock);
+                if fresh {
+                    session.refresh()?;
+                }
+                return Ok(Some(session));
+            }
+        }
+        if !start {
+            return Ok(None);
+        }
+        let socket = endpoint(&dir, root, id);
+        let listener = UnixListener::bind(&socket)?;
+        let stream = UnixStream::connect(&socket)?;
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .arg("--worker")
+            .arg(root)
+            .current_dir("/")
+            .stdin(Stdio::from(OwnedFd::from(listener)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command.spawn()?;
+        drop(lock);
+        let mut session = Self(BufReader::new(stream));
+        if !session.call::<bool>(Request::Open {
+            relative: vec![],
+            identity: id,
+        })? {
+            return Err(io::Error::other("directory changed while opening index"));
+        }
+        Ok(Some(session))
+    }
+
+    fn call<T: DeserializeOwned>(&mut self, req: Request) -> io::Result<T> {
+        send(self.0.get_mut(), &req)?;
+        receive::<Result<T, String>>(&mut self.0)?.map_err(io::Error::other)
+    }
+
+    pub fn view(&mut self, query: &Query) -> io::Result<Option<View>> {
+        self.call(Request::View(query.clone()))
+    }
+
+    pub fn collect(&mut self, ids: Vec<u32>) -> io::Result<Vec<Entry>> {
+        self.call(Request::Collect(ids))
+    }
+
+    pub fn refresh(&mut self) -> io::Result<State> {
+        self.call(Request::Refresh)
+    }
+
+    pub fn status(&mut self) -> io::Result<State> {
+        self.call(Request::Status)
+    }
+
+    pub fn latest(&mut self) -> io::Result<State> {
+        self.call(Request::Latest)
+    }
+}
+
+struct Store {
+    root: PathBuf,
+    current: Arc<Scan>,
+    next: Option<Arc<Scan>>,
+    idle: Instant,
+}
+
+impl Store {
+    fn promote(&mut self) {
+        if self.next.as_ref().is_some_and(|s| s.complete()) {
+            self.current = self.next.take().unwrap();
+        }
+    }
+
+    fn refresh(&mut self) -> io::Result<()> {
+        if self.next.is_none() && self.current.complete() {
+            if self.current.scope(&[], identity(&self.root)?).is_none() {
+                return Err(io::Error::other("scan root replaced; reopen Diskbloom"));
+            }
+            self.next = Some(Arc::new(Scan::start(self.root.clone())?));
+        }
+        Ok(())
+    }
+
+    fn state(&self, scan: &Arc<Scan>) -> State {
+        if !Arc::ptr_eq(scan, &self.current) {
+            State::Updated
+        } else if self.next.is_some() {
+            State::Refreshing
+        } else if !scan.complete() {
+            State::Scanning
+        } else {
+            State::Ready
+        }
+    }
+}
+
+fn reply<T: Serialize>(stream: &mut UnixStream, result: io::Result<T>) -> io::Result<()> {
+    send(stream, &result.map_err(|e| e.to_string()))
+}
+
+fn serve(stream: UnixStream, shared: &Mutex<Store>) -> io::Result<()> {
+    let mut input = BufReader::new(stream);
+    let Request::Open { relative, identity } = receive(&mut input)? else {
+        return Err(io::Error::other("missing index scope"));
+    };
+    let mut scan = {
+        let mut store = shared.lock().unwrap();
+        store.promote();
+        store.current.clone()
+    };
+    let Some(mut scope) = scan.scope(&relative, identity) else {
+        return reply(input.get_mut(), Ok(false));
+    };
+    reply(input.get_mut(), Ok(true))?;
+    loop {
+        let req = receive(&mut input)?;
+        let out = input.get_mut();
+        match req {
+            Request::Open { .. } => return Err(io::Error::other("already opened")),
+            Request::View(mut q) => {
+                let view = scan.scoped_view(scope, &mut q);
+                reply(out, Ok(view))?;
+            }
+            Request::Collect(mut ids) => reply(out, Ok(scan.scoped_collect(scope, &mut ids)))?,
+            Request::Status | Request::Refresh | Request::Latest => {
+                let state = (|| {
+                    let mut store = shared.lock().unwrap();
+                    store.promote();
+                    if matches!(req, Request::Refresh) && Arc::ptr_eq(&scan, &store.current) {
+                        store.refresh()?;
+                    }
+                    if matches!(req, Request::Latest) && !Arc::ptr_eq(&scan, &store.current) {
+                        scope = store
+                            .current
+                            .scope(&relative, identity)
+                            .ok_or_else(|| io::Error::other("folder no longer indexed"))?;
+                        scan = store.current.clone();
+                    }
+                    Ok(store.state(&scan))
+                })();
+                reply(out, state)?;
+            }
+        }
+    }
+}
+
+pub fn worker(root: PathBuf, listener: UnixListener) -> io::Result<()> {
+    let socket = listener
+        .local_addr()?
+        .as_pathname()
+        .ok_or_else(|| io::Error::other("missing index socket"))?
+        .to_owned();
+    let store = Arc::new(Mutex::new(Store {
+        current: Arc::new(Scan::start(root.clone())?),
+        root,
+        next: None,
+        idle: Instant::now(),
+    }));
+    let mut fd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        match unsafe { libc::poll(&mut fd, 1, 30_000) } {
+            -1 => {
+                let e = io::Error::last_os_error();
+                if e.kind() != ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+            0 => {
+                let mut state = store.lock().unwrap();
+                state.promote();
+                if Arc::strong_count(&store) == 1
+                    && state.next.is_none()
+                    && state.current.complete()
+                    && state.idle.elapsed() >= IDLE
+                {
+                    drop(state);
+                    let lock = File::open(socket.parent().unwrap())?;
+                    lock.lock()?;
+                    if unsafe { libc::poll(&mut fd, 1, 0) } == 0 {
+                        fs::remove_file(socket)?;
+                        return Ok(());
+                    }
+                }
+            }
+            _ => {
+                let (stream, _) = listener.accept()?;
+                let store = store.clone();
+                std::thread::Builder::new().spawn(move || {
+                    let _ = serve(stream, &store);
+                    store.lock().unwrap().idle = Instant::now();
+                })?;
+            }
+        }
+    }
+}
+
+pub fn stale(view: &View) -> bool {
+    !view.scanning && unix_time().saturating_sub(view.started_at) >= MAX_AGE.as_secs()
+}
+
+pub fn unix_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}

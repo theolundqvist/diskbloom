@@ -64,7 +64,7 @@
         <nav class="arrows" aria-label="History">
           <button id="back" class="icon-button" aria-label="Back" title="Back" disabled><svg class="icon"><use href="#i-left"/></svg></button>
           <button id="forward" class="icon-button" aria-label="Forward" title="Forward" disabled><svg class="icon"><use href="#i-right"/></svg></button>
-          <button id="up" class="icon-button" aria-label="Up one folder" title="Up one folder (Backspace)" disabled><svg class="icon"><use href="#i-up"/></svg></button>
+          <button id="up" class="icon-button" aria-label="Up one folder" title="Up one folder (Esc)" disabled><svg class="icon"><use href="#i-up"/></svg></button>
         </nav>
         <nav id="breadcrumbs" aria-label="Current folder"></nav>
         <label class="picker" title="Number of rings on the map">
@@ -126,8 +126,8 @@
   <footer>
     <button id="status" title="Scan details"><span id="indicator" class="spinner"></span><span id="progress">Connecting…</span><span id="warnings" hidden></span></button>
     <button class="shortcuts" id="shortcuts" aria-label="Keyboard shortcuts">
-      <span><kbd>↑</kbd><kbd>↓</kbd> Select</span><span><kbd>↵</kbd> Open</span><span><kbd>←</kbd> Up</span>
-      <span><kbd>Space</kbd> Collect</span><span><kbd>C</kbd> Review</span><span><kbd>?</kbd> Help</span>
+      <span><kbd>↑</kbd><kbd>↓</kbd> Select</span><span><kbd>↵</kbd> Open</span><span><kbd>Esc</kbd> Up</span>
+      <span><kbd>Backspace</kbd> Collect</span><span><kbd>C</kbd> Review</span><span><kbd>?</kbd> Help</span>
     </button>
   </footer>
 
@@ -173,12 +173,12 @@
       <dl class="keys">
         <dt>Select an item</dt><dd><kbd>↑</kbd> <kbd>↓</kbd> or <kbd>K</kbd> <kbd>J</kbd></dd>
         <dt>Open</dt><dd><kbd>Enter</kbd> or <kbd>→</kbd></dd>
-        <dt>Parent folder</dt><dd><kbd>←</kbd> or <kbd>Backspace</kbd></dd>
+        <dt>Parent folder</dt><dd><kbd>Esc</kbd> or <kbd>←</kbd></dd>
         <dt>First / last on page</dt><dd><kbd>Home</kbd> <kbd>End</kbd></dd>
         <dt>Fewer / more rings</dt><dd><kbd>−</kbd> <kbd>+</kbd></dd>
         <dt>Search this folder</dt><dd><kbd>/</kbd></dd>
         <dt>Item details</dt><dd><kbd>I</kbd></dd>
-        <dt>Collect or remove</dt><dd><kbd>Space</kbd></dd>
+        <dt>Collect · remove in review</dt><dd><kbd>Backspace</kbd></dd>
         <dt>Review collector</dt><dd><kbd>C</kbd></dd>
         <dt>Clear search / close</dt><dd><kbd>Esc</kbd></dd>
       </dl>

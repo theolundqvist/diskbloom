@@ -223,6 +223,7 @@ struct Drawing<'a> {
     active: Option<Slot>,
     gap: f32,
     aa: f32,
+    powerline: bool,
 }
 
 impl Drawing<'_> {
@@ -265,6 +266,7 @@ impl Drawing<'_> {
         let mut rows = [[0i32; 3]; 8];
         let mut cols = [[0i32; 3]; 8];
         let mut corners = [[0i32; 3]; 4];
+        let mut diagonals = [[0i32; 3]; 2];
         for (i, row) in rows.iter_mut().enumerate() {
             let py = y + (i as f32 - 3.5) * self.geometry.aspect / 8.0;
             for (j, col) in cols.iter_mut().enumerate() {
@@ -274,6 +276,10 @@ impl Drawing<'_> {
                     row[k] += i32::from(v);
                     col[k] += i32::from(v);
                     corner[k] += i32::from(v);
+                    if self.powerline {
+                        diagonals[0][k] += i32::from(v) * (i > j) as i32;
+                        diagonals[1][k] += i32::from(v) * (i + j < 7) as i32;
+                    }
                 }
             }
         }
@@ -312,6 +318,10 @@ impl Drawing<'_> {
             let n = (i as i32 + 1) * 8;
             fit(['▏', '▎', '▍', '▌', '▋', '▊', '▉'][i], left, n);
             fit(['▁', '▂', '▃', '▄', '▅', '▆', '▇'][i], bottom, n);
+        }
+        if self.powerline {
+            fit('\u{e0b8}', diagonals[0], 28);
+            fit('\u{e0bc}', diagonals[1], 28);
         }
         for (ch, color) in ['▘', '▝', '▖', '▗'].into_iter().zip(corners) {
             fit(ch, color, 16);
@@ -419,12 +429,12 @@ impl Renderer {
             let gap = if pixels {
                 0.125
             } else {
-                0.24_f32.min(geometry.band * 0.10)
+                0.16_f32.min(geometry.band * 0.065)
             };
             let aa = if pixels {
                 1.0 / geometry.pixel_scale
             } else {
-                0.14
+                0.52
             };
             let drawing = Drawing {
                 chart,
@@ -432,6 +442,8 @@ impl Renderer {
                 active,
                 gap,
                 aa,
+                powerline: !pixels
+                    && std::env::var_os("DISKBLOOM_POWERLINE").is_some_and(|v| v == "1"),
             };
             if pixels {
                 drawing.image(out)?;

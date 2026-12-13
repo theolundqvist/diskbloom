@@ -25,7 +25,20 @@ diskbloom ~/Downloads             # terminal
 diskbloom --web ~                 # open the printed URL in a browser
 ```
 
-Omit the directory to scan the current folder. You can explore while the scan runs. To rescan, restart Diskbloom.
+Omit the directory to explore the current folder. The first visit scans it. Reopen to use the same in-memory index, including while it’s building. A timestamp marks the start of the scan, not a guarantee that the disk is unchanged. Press `R` to refresh or start with `--fresh`. The terminal keeps the last full map visible during a refresh and refreshes on open after 15 minutes. A selection keeps its original index until you clear it and load the update.
+
+A private worker keeps the index in memory for an hour after the last client disconnects. `diskbloom index DIRECTORY` keeps it available until you stop the command. No filename database is written. A subfolder can reuse a larger index; hard links remain attributed to their first name in that index. Use `--fresh` for an independent scan of just that folder.
+
+## For scripts and agents
+
+```sh
+diskbloom status .                       # never starts a scan
+diskbloom inspect . --limit 20            # largest direct children
+diskbloom search assets . --sort modified # recursive, most recently edited first
+diskbloom inspect . --fresh --offset 50   # rebuild and wait for page two
+```
+
+Each command prints one JSON object. Inspect and search wait for a finished pass; check `errors` for unreadable entries. `complete` means the pass ended, not that it was error-free. `started_at` and `modified` are Unix seconds. Folder modification times include descendants. `indexed_from` identifies the scan root. `bytes` measures allocated space. Page with `--limit` (1–500) and `--offset`; `total` counts matching entries. Sort by `size`, `name`, `modified` or `files`; prefix with `-` to reverse. Errors go to stderr as JSON with a nonzero exit code.
 
 ## In the terminal
 
@@ -36,17 +49,18 @@ Use the mouse or press `Tab` to move from the list onto the rings. Up and down t
 | Action | Terminal | Browser |
 | --- | --- | --- |
 | Select an entry | `↑` `↓` or `k` `j` | `↑` `↓` or `k` `j` |
-| Go up from the list | `←` or `h` | `←` or `Backspace` |
+| Go up | `Esc` or `←` | `Esc` or `←` |
 | Back / forward | `[` `]` | Browser history |
 | Show more / fewer rings | `+` `-` | `+` `-` |
 | Search below this folder | `/` | `/` |
 | Sort / reverse | `s` `r` | Sort menu and arrow |
 | Inspect selection | `i` | `i` |
-| Collect / review | `Space` `c` | `Space` `c` |
+| Collect / remove in review | `Backspace` | `Backspace` |
+| Review | `c` | `c` |
 | Show controls | `?` | `?` |
 | Quit | `q` | `Ctrl-C` in the serving terminal |
 
-Direct Kitty and Ghostty sessions draw a pixel-resolution map. In tmux, Mosh and other text terminals, Diskbloom fits colored Unicode shapes to each cell. A taller pane gives the map more detail. Press `v` to switch between the split view, list and map. On narrow terminals the list takes priority.
+Direct Kitty and Ghostty sessions draw a pixel-resolution map. In tmux, Mosh and other text terminals, Diskbloom fits colored Unicode shapes to each cell. With a Nerd Font, set `DISKBLOOM_POWERLINE=1` for smoother diagonals. A taller pane gives the map more detail. Press `v` to switch between the split view, list and map. On narrow terminals the list takes priority.
 
 ## In the browser
 

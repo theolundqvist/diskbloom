@@ -201,14 +201,14 @@ impl Order {
     }
 
     fn recursive(self) -> bool {
-        matches!(self.field, Field::Size | Field::Files)
+        self.field != Field::Name
     }
 
     fn compare(self, index: &Index, a: u32, b: u32) -> Ordering {
         let primary = match self.field {
             Field::Size => index.bytes(b).cmp(&index.bytes(a)),
             Field::Name => Ordering::Equal,
-            Field::Modified => index.node(b).modified.cmp(&index.node(a).modified),
+            Field::Modified => index.modified(b).cmp(&index.modified(a)),
             Field::Files => {
                 let files = |id| index.folder(id).map_or(0, |d| d.files);
                 files(b).cmp(&files(a))

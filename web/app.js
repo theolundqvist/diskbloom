@@ -451,8 +451,8 @@ function renderInspector(entry, arc) {
   const parent = arc?.item.id === entry.id && arc.parent?.item;
   if (entry.errors) meta.append(el('span', 'warning', count(entry.errors, 'read error')));
   else if (parent) meta.append(el('span', '', `${percent(entry.bytes, parent.bytes)} of ${parent.name}`));
-  else if (entry.modified) meta.append(el('span', '', date(entry)));
-  meta.title = `Modified: ${date(entry, longDate)}`;
+  else if (entry.modified) meta.append(el('span', '', `Last edited ${date(entry)}`));
+  meta.title = `Last edited: ${date(entry, longDate)}`;
   updateCollectButton($('collect'), entry);
 
   const caption = $('caption');
@@ -576,7 +576,8 @@ function renderDisk() {
   portion(remaining, '#69758f');
   $('indicator').classList.toggle('spinner', scanning);
   const duration = elapsed_ms < 1000 ? `${elapsed_ms} ms` : `${(elapsed_ms / 1000).toFixed(1)} s`;
-  $('progress').textContent = `${scanning ? 'Scanning' : 'Scanned'} ${count(scanned, 'item')} · ${duration}`;
+  const started = longDate.format(view.started_at * 1000);
+  $('progress').textContent = scanning ? `Scanning ${count(scanned, 'item')} · ${duration}` : `Indexed ${started}`;
   $('warnings').hidden = !root.errors;
   $('warnings').textContent = count(root.errors, 'read error');
   $('scan-root').textContent = root.path;
@@ -584,7 +585,7 @@ function renderDisk() {
     ['Capacity', capacity ? size(capacity) : 'Unknown'], ['Used', capacity ? size(used) : 'Unknown'],
     ['Available', capacity ? size(available) : 'Unknown'], ['Scanned space', `${size(root.bytes)} · ${count(root.bytes, 'byte')}`],
     ['Items', `${count(root.files, 'file')} · ${count(root.dirs, 'folder')}`],
-    [scanning ? 'Scanning' : 'Scan complete', duration], ['Read errors', number.format(root.errors)],
+    ['Scan started', started], [scanning ? 'Scanning' : 'Scan complete', duration], ['Read errors', number.format(root.errors)],
   ]);
 }
 
@@ -919,8 +920,9 @@ function renderCollection() {
   $('summary').textContent = `${count(collected.length, 'item')} · ${size(total)}`;
   $('summary').title = count(total, 'byte');
   const list = $('collected');
+  const focus = [...list.children].indexOf(document.activeElement.closest('.chosen'));
   list.replaceChildren();
-  if (!collected.length) list.append(el('p', '', 'Use the + beside a file or folder, or press Space, to collect it here.'));
+  if (!collected.length) list.append(el('p', '', 'Backspace adds the selected item.'));
   for (const entry of collected) {
     const row = el('div', 'chosen');
     const open = el('button', 'open');
@@ -937,12 +939,14 @@ function renderCollection() {
     row.append(open, remove);
     list.append(row);
   }
+  if (focus !== -1) (list.children[Math.min(focus, collected.length - 1)]?.querySelector('.open') || $('collection').querySelector('.close')).focus();
   $('clear').disabled = $('copy-all').disabled = !collected.length;
 }
 
 $('review').onclick = () => {
   renderCollection();
   $('collection').showModal();
+  $('collected').querySelector('.open')?.focus();
 };
 $('clear').onclick = () => {
   wanted.clear();
@@ -959,9 +963,20 @@ for (const dialog of document.querySelectorAll('dialog')) {
 }
 
 window.addEventListener('keydown', event => {
-  if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey || document.querySelector('dialog[open]')) return;
+  if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
   const key = event.key;
   const target = event.target;
+  if (document.querySelector('dialog[open]')) {
+    if (key !== 'Backspace' || target.matches('input, textarea, [contenteditable]')) return;
+    if (target.closest('#details')) {
+      if (!wanted.has(inspected.id)) toggle(inspected);
+    } else if (target.closest('#collection')) {
+      const row = target.closest('.chosen');
+      if (row && !event.repeat) row.querySelector('.icon-button').click();
+    }
+    event.preventDefault();
+    return;
+  }
   if (target === $('search')) {
     if (key === 'Escape') {
       clearSearch();
@@ -985,11 +1000,13 @@ window.addEventListener('keydown', event => {
   else if (key === 'ArrowUp' || key === 'k') move(-1);
   else if (key === 'Home') move(-Infinity);
   else if (key === 'End') move(Infinity);
-  else if (key === 'ArrowLeft' || key === 'Backspace') goUp();
+  else if (key === 'ArrowLeft' || key === 'Escape') goUp();
   else if (key === 'ArrowRight' || key === 'Enter') activate(selected, event.shiftKey);
   else if (key === '+' || key === '=') depth(query.depth + 1);
   else if (key === '-') depth(query.depth - 1);
-  else if (key === ' ') toggle(selected);
+  else if (key === 'Backspace') {
+    if (selected && !wanted.has(selected.id)) toggle(selected);
+  }
   else if (key.toLowerCase() === 'c') $('review').click();
   else if (key.toLowerCase() === 'i') details(selected);
   else return;

@@ -110,7 +110,7 @@ impl Pool<'_> {
             match task {
                 Job::Directory(id, parent) => match self.open(id, parent.as_deref(), &mut names) {
                     Ok(stream) => self.list(id, stream, &mut batch, &mut names),
-                    Err(_) => progress(&mut self.shared.index.write().unwrap(), id, 0, 0, 0, 1),
+                    Err(_) => progress(&mut self.shared.index.write().unwrap(), id, 0, 0, 0, 1, 0),
                 },
                 Job::Stat(id, parent, chunk) => {
                     batch.stat(parent.as_raw_fd(), &chunk, self.mount);
@@ -211,6 +211,7 @@ impl Pool<'_> {
         let mut index = self.shared.index.write().unwrap();
         let first = index.len;
         let mut bytes = 0u64;
+        let mut modified = 0;
         let mut dirs = 0;
         for (range, mut meta) in batch.entries.drain(..) {
             if index.len == u32::MAX {
@@ -227,6 +228,7 @@ impl Pool<'_> {
                 meta.bytes = 0;
             }
             bytes = bytes.saturating_add(meta.bytes);
+            modified = modified.max(meta.modified);
             index.push(id, &names[range], &meta);
         }
         let ids = first..index.len;
@@ -238,6 +240,7 @@ impl Pool<'_> {
             ids.len() as u32 - dirs,
             dirs,
             std::mem::take(&mut batch.errors),
+            modified,
         );
         drop(index);
         if dirs > 0 {
@@ -278,7 +281,15 @@ impl Batch {
     }
 }
 
-fn progress(index: &mut Index, mut id: u32, bytes: u64, files: u32, dirs: u32, errors: u64) {
+fn progress(
+    index: &mut Index,
+    mut id: u32,
+    bytes: u64,
+    files: u32,
+    dirs: u32,
+    errors: u64,
+    modified: u64,
+) {
     let end = index.len;
     loop {
         let dir = index.folder_mut(id);
@@ -286,6 +297,7 @@ fn progress(index: &mut Index, mut id: u32, bytes: u64, files: u32, dirs: u32, e
         dir.files += files;
         dir.dirs += dirs;
         dir.errors += errors;
+        dir.modified = dir.modified.max(modified);
         dir.end = end;
         if id == 0 {
             break;

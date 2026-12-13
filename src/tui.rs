@@ -19,7 +19,7 @@ use crossterm::{
 };
 
 use crate::model::{Entry, Query, View};
-use crate::scan::Scan;
+use crate::session::{Session, State, stale};
 use chart::{Chart, Slot};
 use layout::{Layout, Zones};
 use paint::Canvas;
@@ -71,7 +71,8 @@ struct Place {
 }
 
 struct App<'a> {
-    scan: &'a Scan,
+    scan: &'a mut Session,
+    state: State,
     view: View,
     here: Place,
     back: Vec<Place>,
@@ -94,15 +95,21 @@ struct App<'a> {
 }
 
 impl<'a> App<'a> {
-    fn new(scan: &'a Scan) -> io::Result<Self> {
+    fn new(scan: &'a mut Session) -> io::Result<Self> {
         let here = Place::default();
         let view = scan
-            .view(&here.query)
+            .view(&here.query)?
             .ok_or_else(|| io::Error::other("Missing scan root"))?;
+        let state = if stale(&view) {
+            scan.refresh()?
+        } else {
+            scan.status()?
+        };
         let mut chart = Chart::default();
         chart.update(&view, here.query.depth);
         Ok(Self {
             scan,
+            state,
             view,
             here,
             back: Vec::new(),
@@ -179,15 +186,15 @@ impl<'a> App<'a> {
         self.arc.or_else(|| self.chart.find(self.selected()?.id))
     }
 
-    fn load(&mut self, track: Option<u32>) {
+    fn load(&mut self, track: Option<u32>) -> io::Result<()> {
         let arc = self.arc.map(|s| self.chart.get(s).id);
         let q = &self.here.query;
         let rebuild =
             self.view.scanning || self.view.current.id != q.id || self.chart.depth() != q.depth;
         self.view = self
             .scan
-            .view(q)
-            .expect("navigation only uses scanned entries");
+            .view(q)?
+            .ok_or_else(|| io::Error::other("unknown directory"))?;
         if let Some(index) = track.and_then(|id| self.view.items.iter().position(|e| e.id == id)) {
             self.here.cursor.index = q.offset + index;
         }
@@ -196,9 +203,46 @@ impl<'a> App<'a> {
             self.arc = arc.and_then(|id| self.chart.find(id));
         }
         self.hover = None;
+        Ok(())
     }
 
-    fn refresh(&mut self) {
+    fn update(&mut self, requested: bool) -> io::Result<()> {
+        self.state = if requested {
+            self.scan.refresh()?
+        } else {
+            self.scan.status()?
+        };
+        if self.state != State::Updated {
+            return Ok(());
+        }
+        if !self.marks.is_empty() {
+            if requested {
+                self.notify("Clear the collector before switching indexes");
+            }
+            return Ok(());
+        }
+        if !requested
+            && (self.here.query.id != 0
+                || !self.here.query.search.is_empty()
+                || self.review
+                || self.popup.is_some()
+                || self.editing.is_some()
+                || self.arc.is_some())
+        {
+            return Ok(());
+        }
+        self.state = self.scan.latest()?;
+        self.close_layers();
+        self.back.clear();
+        self.future.clear();
+        self.here.query.id = 0;
+        self.here.query.search.clear();
+        self.reset_filter()?;
+        self.chart.update(&self.view, self.here.query.depth);
+        Ok(())
+    }
+
+    fn refresh(&mut self) -> io::Result<()> {
         let cur = self.here.cursor;
         let track = (cur.index != 0 || self.hover.is_some())
             .then(|| {
@@ -208,22 +252,26 @@ impl<'a> App<'a> {
                     .map(|e| e.id)
             })
             .flatten();
-        self.load(track);
+        self.load(track)?;
         if !self.marks.is_empty() {
-            self.marks = self.scan.collect(&self.mark_ids());
+            self.marks = self.scan.collect(self.mark_ids())?;
         }
         if let Some(Popup::Info(entry)) = &mut self.popup
-            && let Some(live) = self.scan.collect(&[entry.id]).pop()
+            && let Some(live) = self.scan.collect(vec![entry.id])?.pop()
         {
             *entry = live;
         }
+        if !self.view.scanning {
+            self.state = self.scan.status()?;
+        }
+        Ok(())
     }
 
-    fn fit(&mut self, page: usize) {
+    fn fit(&mut self, page: usize) -> io::Result<()> {
         self.page = page.max(1);
         if self.review {
             self.review_cursor.fit(self.marks.len(), self.page);
-            return;
+            return Ok(());
         }
         self.here.cursor.fit(self.view.total, self.page);
         let top = self.here.cursor.top;
@@ -232,15 +280,16 @@ impl<'a> App<'a> {
         if top < q.offset || end > q.offset + self.view.items.len() {
             q.limit = 150.max(self.page + 80);
             q.offset = top.saturating_sub(40);
-            self.load(None);
+            self.load(None)?;
         }
+        Ok(())
     }
 
-    fn reset_filter(&mut self) {
+    fn reset_filter(&mut self) -> io::Result<()> {
         self.here.query.offset = 0;
         self.here.cursor = Cursor::default();
         self.arc = None;
-        self.load(None);
+        self.load(None)
     }
 
     fn close_layers(&mut self) {
@@ -251,10 +300,10 @@ impl<'a> App<'a> {
         self.hover = None;
     }
 
-    fn visit(&mut self, id: u32) {
+    fn visit(&mut self, id: u32) -> io::Result<()> {
         self.close_layers();
         if id == self.here.query.id {
-            return;
+            return Ok(());
         }
         let mut next = Place::default();
         next.query.id = id;
@@ -264,10 +313,10 @@ impl<'a> App<'a> {
         let track = old.query.id;
         self.back.push(old);
         self.future.clear();
-        self.load(Some(track));
+        self.load(Some(track))
     }
 
-    fn history(&mut self, forward: bool) {
+    fn history(&mut self, forward: bool) -> io::Result<()> {
         let (from, to) = if forward {
             (&mut self.future, &mut self.back)
         } else {
@@ -276,42 +325,46 @@ impl<'a> App<'a> {
         if let Some(place) = from.pop() {
             to.push(std::mem::replace(&mut self.here, place));
             self.close_layers();
-            self.load(None);
+            self.load(None)?;
         }
+        Ok(())
     }
 
-    fn parent(&mut self) {
+    fn parent(&mut self) -> io::Result<()> {
         if let Some(parent) = self.view.ancestors.last() {
             if self.back.last().is_some_and(|p| p.query.id == parent.id) {
-                self.history(false);
+                self.history(false)?;
             } else {
-                self.visit(parent.id);
+                self.visit(parent.id)?;
             }
         }
+        Ok(())
     }
 
-    fn open(&mut self) {
+    fn open(&mut self) -> io::Result<()> {
         if self.hover == Some(Hit::Up) {
-            self.parent();
+            self.parent()?;
         } else if let Some(entry) = self.selected() {
             if entry.dir {
-                self.visit(entry.id);
+                self.visit(entry.id)?;
             } else {
-                self.info(entry.id);
+                self.info(entry.id)?;
             }
         }
+        Ok(())
     }
 
-    fn info(&mut self, id: u32) {
-        if let Some(entry) = self.scan.collect(&[id]).pop() {
+    fn info(&mut self, id: u32) -> io::Result<()> {
+        if let Some(entry) = self.scan.collect(vec![id])?.pop() {
             self.popup = Some(Popup::Info(entry));
             self.scroll = 0;
         }
+        Ok(())
     }
 
-    fn reveal(&mut self) {
+    fn reveal(&mut self) -> io::Result<()> {
         let Some(id) = self.selected().map(|e| e.id) else {
-            return;
+            return Ok(());
         };
         let q = Query {
             id,
@@ -319,41 +372,56 @@ impl<'a> App<'a> {
             depth: 1,
             ..Query::default()
         };
-        if let Some(view) = self.scan.view(&q)
+        if let Some(view) = self.scan.view(&q)?
             && let Some(parent) = view.ancestors.last()
         {
-            self.visit(parent.id);
+            self.visit(parent.id)?;
             if !self.here.query.search.is_empty() {
                 self.here.query.search.clear();
-                self.reset_filter();
+                self.reset_filter()?;
             }
             if let Some(i) = self.view.items.iter().position(|e| e.id == id) {
                 self.here.cursor.index = self.here.query.offset + i;
             }
         }
+        Ok(())
     }
 
     fn mark_ids(&self) -> Vec<u32> {
         self.marks.iter().map(|e| e.id).collect()
     }
 
-    fn toggle(&mut self) {
+    fn collect(&mut self, toggle: bool) -> io::Result<()> {
         let Some(id) = self.selected().map(|e| e.id) else {
-            return;
+            return Ok(());
         };
+        let before: u64 = self.marks.iter().map(|e| e.bytes).sum();
         if let Some(pos) = self.marks.iter().position(|e| e.id == id) {
-            self.marks.remove(pos);
-            self.notify("Removed from collector");
+            if !toggle && !self.review {
+                return Ok(());
+            }
+            let entry = self.marks.remove(pos);
+            self.notify(format!("−{} selected", layout::bytes(entry.bytes)));
         } else {
             let mut ids = self.mark_ids();
             ids.push(id);
-            self.marks = self.scan.collect(&ids);
+            let marks = self.scan.collect(ids)?;
+            if marks.len() > 500 {
+                self.notify("Collector full");
+                return Ok(());
+            }
+            self.marks = marks;
             if self.marks.iter().any(|e| e.id == id) {
-                self.notify("Added to collector");
+                let after: u64 = self.marks.iter().map(|e| e.bytes).sum();
+                self.notify(format!(
+                    "+{} selected",
+                    layout::bytes(after.saturating_sub(before))
+                ));
             } else {
-                self.notify("Included in a collected folder");
+                self.notify("Already included");
             }
         }
+        Ok(())
     }
 
     fn copy(&mut self, all: bool) -> io::Result<()> {
@@ -404,7 +472,7 @@ impl<'a> App<'a> {
         }
     }
 
-    fn change_sort(&mut self, reverse: bool) {
+    fn change_sort(&mut self, reverse: bool) -> io::Result<()> {
         let sort = &mut self.here.query.sort;
         if reverse {
             if sort.starts_with('-') {
@@ -419,10 +487,10 @@ impl<'a> App<'a> {
                 .unwrap_or(0);
             *sort = SORTS[(pos + 1) % SORTS.len()].into();
         }
-        self.reset_filter();
+        self.reset_filter()
     }
 
-    fn edit(&mut self, key: KeyEvent) {
+    fn edit(&mut self, key: KeyEvent) -> io::Result<()> {
         use KeyCode::*;
         let pos = self.editing.as_mut().unwrap();
         let s = &mut self.here.query.search;
@@ -449,18 +517,35 @@ impl<'a> App<'a> {
                 s.clear();
                 self.editing = None;
             }
-            Left => return *pos = prev,
-            Right => return *pos = next,
-            Home => return *pos = 0,
-            End => return *pos = s.len(),
-            Enter | Tab => return self.editing = None,
-            Up => return self.move_by(-1),
-            Down => return self.move_by(1),
-            PageUp => return self.move_by(-(self.page as isize)),
-            PageDown => return self.move_by(self.page as isize),
-            _ => return,
+            Left | Right | Home | End => {
+                *pos = match key.code {
+                    Left => prev,
+                    Right => next,
+                    Home => 0,
+                    _ => s.len(),
+                };
+                return Ok(());
+            }
+            Enter | Tab => {
+                self.editing = None;
+                return Ok(());
+            }
+            Up | Down | PageUp | PageDown => {
+                let step = if matches!(key.code, PageUp | PageDown) {
+                    self.page as isize
+                } else {
+                    1
+                };
+                self.move_by(if matches!(key.code, PageUp | Up) {
+                    -step
+                } else {
+                    step
+                });
+                return Ok(());
+            }
+            _ => return Ok(()),
         }
-        self.reset_filter();
+        self.reset_filter()
     }
 
     fn key(&mut self, key: KeyEvent) -> io::Result<()> {
@@ -472,9 +557,9 @@ impl<'a> App<'a> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, Char('c' | 'd')) {
             self.quit = true;
         } else if self.editing.is_some() {
-            self.edit(key);
+            self.edit(key)?;
         } else if key.modifiers.contains(KeyModifiers::ALT) && matches!(key.code, Left | Right) {
-            self.history(key.code == Right);
+            self.history(key.code == Right)?;
         } else if (key.modifiers - KeyModifiers::SHIFT).is_empty() {
             self.command(key.code)?;
         }
@@ -506,33 +591,34 @@ impl<'a> App<'a> {
             Esc | Char('?') if self.popup.is_some() => self.popup = None,
             _ if matches!(self.popup, Some(Popup::Help)) => {}
             Char('y' | 'Y') => self.copy(key == Char('Y'))?,
-            Char(' ') => self.toggle(),
-            Char('p') => self.reveal(),
+            Backspace => self.collect(false)?,
+            Char('p') => self.reveal()?,
             Enter | Right | Char('l') if self.popup.is_some() => {
                 if self.selected().is_some_and(|e| e.dir) {
-                    self.open();
+                    self.open()?;
                 } else {
                     self.popup = None;
                 }
             }
-            Left | Backspace | Char('i') if self.popup.is_some() => self.popup = None,
+            Left | Char('i') if self.popup.is_some() => self.popup = None,
             _ if self.popup.is_some() => {}
             Char('?') | F(1) => {
                 self.popup = Some(Popup::Help);
                 self.scroll = 0;
             }
-            Char('i') => self.info(self.selected().unwrap_or(&self.view.current).id),
-            Char('I') => self.info(self.view.current.id),
+            Char('i') => self.info(self.selected().unwrap_or(&self.view.current).id)?,
+            Char('I') => self.info(self.view.current.id)?,
             Char('c') => {
                 self.arc = None;
                 self.review = !self.review;
             }
-            Enter => self.open(),
-            Left | Backspace | Esc | Char('h') if self.review => self.review = false,
+            Enter => self.open()?,
+            Left | Esc | Char('h') if self.review => self.review = false,
             Char('C') if self.review => self.marks.clear(),
             _ if self.review => {}
-            Char('[') => self.history(false),
-            Char(']') => self.history(true),
+            Char('[') => self.history(false)?,
+            Char(']') => self.history(true)?,
+            Char('R') => self.update(true)?,
             Char('/') => {
                 if self.mode == Mode::Chart {
                     self.mode = Mode::Split;
@@ -542,9 +628,8 @@ impl<'a> App<'a> {
             }
             Esc if !self.here.query.search.is_empty() => {
                 self.here.query.search.clear();
-                self.reset_filter();
+                self.reset_filter()?;
             }
-            Esc if self.arc.is_some() => self.arc = None,
             Left | Char('h') if self.arc.is_some() => {
                 self.arc = self.chart.inner(self.arc.unwrap())
             }
@@ -552,12 +637,12 @@ impl<'a> App<'a> {
                 if let Some(outer) = self.chart.outer(self.arc.unwrap()) {
                     self.arc = Some(outer);
                 } else {
-                    self.open();
+                    self.open()?;
                 }
             }
-            Right | Char('l') => self.open(),
-            Left | Backspace | Char('h') => self.parent(),
-            Char('~') => self.visit(0),
+            Right | Char('l') => self.open()?,
+            Left | Esc | Char('h') => self.parent()?,
+            Char('~') => self.visit(0)?,
             Tab | BackTab => {
                 if self.arc.is_some() {
                     self.arc = None;
@@ -573,15 +658,15 @@ impl<'a> App<'a> {
                     }
                 }
             }
-            Char('s') => self.change_sort(false),
-            Char('r') => self.change_sort(true),
+            Char('s') => self.change_sort(false)?,
+            Char('r') => self.change_sort(true)?,
             Char('-' | '+' | '=') => {
                 let delta = if key == Char('-') { -1 } else { 1 };
                 let depth = &mut self.here.query.depth;
                 let next = depth.saturating_add_signed(delta).clamp(1, 6);
                 if *depth != next {
                     *depth = next;
-                    self.load(None);
+                    self.load(None)?;
                 }
             }
             Char('v') => {
@@ -627,7 +712,7 @@ impl<'a> App<'a> {
         }
         if mouse.kind == Down(MouseButton::Right) {
             if matches!(hit, Some(Hit::Row(_) | Hit::Mark(_) | Hit::Arc(_))) {
-                self.toggle();
+                self.collect(true)?;
             }
         } else if matches!(
             mouse.kind,
@@ -638,7 +723,7 @@ impl<'a> App<'a> {
                     key @ (KeyCode::Enter | KeyCode::Esc | KeyCode::Up | KeyCode::Down),
                 )) = hit
             {
-                self.edit(KeyEvent::new(key, KeyModifiers::NONE));
+                self.edit(KeyEvent::new(key, KeyModifiers::NONE))?;
                 self.hover = None;
                 return Ok(true);
             }
@@ -647,10 +732,10 @@ impl<'a> App<'a> {
             match hit {
                 Some(Hit::Seek(i)) => self.cursor_mut().index = i,
                 _ if matches!(mouse.kind, Drag(_)) => {}
-                Some(Hit::Mark(_)) => self.toggle(),
-                Some(Hit::Row(_) | Hit::Arc(_)) => self.open(),
-                Some(Hit::Go(id)) => self.visit(id),
-                Some(Hit::Up) => self.parent(),
+                Some(Hit::Mark(_)) => self.collect(true)?,
+                Some(Hit::Row(_) | Hit::Arc(_)) => self.open()?,
+                Some(Hit::Go(id)) => self.visit(id)?,
+                Some(Hit::Up) => self.parent()?,
                 Some(Hit::Key(key)) => self.command(key)?,
                 None => {}
             }
@@ -731,7 +816,7 @@ impl Drop for Terminal {
     }
 }
 
-pub fn run(scan: &Scan) -> io::Result<()> {
+pub fn run(scan: &mut Session) -> io::Result<()> {
     let mut app = App::new(scan)?;
     let mut term = Terminal::enter()?;
     let mut metrics = layout::Metrics::read()?;
@@ -743,10 +828,16 @@ pub fn run(scan: &Scan) -> io::Result<()> {
     let mut dirty = true;
     while !app.quit && !STOP.load(Ordering::Relaxed) {
         let now = Instant::now();
-        if app.view.scanning && now >= refresh {
-            app.refresh();
+        if now >= refresh {
+            if app.view.scanning {
+                app.refresh()?;
+                dirty = true;
+            } else if app.state == State::Refreshing {
+                let previous = app.state;
+                app.update(false)?;
+                dirty |= app.state != previous;
+            }
             refresh = Instant::now() + REFRESH;
-            dirty = true;
         }
         if app.notice.as_ref().is_some_and(|(_, until)| now >= *until) {
             app.notice = None;
@@ -755,7 +846,7 @@ pub fn run(scan: &Scan) -> io::Result<()> {
         if dirty {
             app.wide = metrics.w >= 72 && metrics.h >= 17;
             let layout = Layout::new(&app, metrics);
-            app.fit(layout.page());
+            app.fit(layout.page())?;
             frame.reset(metrics.w, metrics.h);
             zones.reset();
             out.clear();
@@ -792,7 +883,7 @@ pub fn run(scan: &Scan) -> io::Result<()> {
                 let insert: String = text.chars().filter(|c| !c.is_control()).collect();
                 app.here.query.search.insert_str(*pos, &insert);
                 *pos += insert.len();
-                app.reset_filter();
+                app.reset_filter()?;
             }
             Event::Resize(_, _) => {
                 metrics = layout::Metrics::read()?;
