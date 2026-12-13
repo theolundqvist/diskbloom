@@ -3,6 +3,7 @@ use std::io::{self, Write};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 
+use super::motion::{Motion, Phase, Wave, ease};
 use super::paint::{BG, COLORS, Canvas, Color, INK, Rect};
 use crate::model::{Entry, View};
 
@@ -20,17 +21,25 @@ pub(super) struct Segment {
     parent: Option<Slot>,
     start: f32,
     end: f32,
+    original: (f32, f32),
+    selected: bool,
+    removed: (f32, f32),
 }
 
 #[derive(Default)]
 pub(super) struct Chart {
     rings: Vec<Vec<Segment>>,
     revision: usize,
+    current: u32,
+    removed: f32,
+    wave: Wave,
+    palette: std::collections::HashMap<String, Color>,
 }
 
 impl Chart {
     pub fn update(&mut self, view: &View, depth: usize) {
         self.revision = self.revision.wrapping_add(1);
+        self.current = view.current.id;
         self.rings.resize_with(depth, Vec::new);
         for ring in &mut self.rings {
             ring.clear();
@@ -57,10 +66,21 @@ impl Chart {
             if start >= stop {
                 continue;
             }
-            let (family, color) = parent.map_or((entry.id, COLORS[i % COLORS.len()]), |p| {
-                let segment = self.get(p);
-                (segment.family, segment.color)
-            });
+            let (family, color) = parent.map_or_else(
+                || {
+                    (
+                        entry.id,
+                        self.palette
+                            .get(&entry.path)
+                            .copied()
+                            .unwrap_or(COLORS[i % COLORS.len()]),
+                    )
+                },
+                |p| {
+                    let segment = self.get(p);
+                    (segment.family, segment.color)
+                },
+            );
             let slot = Slot {
                 ring: level,
                 index: self.rings[level].len(),
@@ -73,6 +93,9 @@ impl Chart {
                 parent,
                 start,
                 end: stop,
+                original: (start, stop),
+                selected: false,
+                removed: (0.0, 0.0),
             });
             if !entry.children.is_empty() {
                 self.branch(&entry.children, Some(slot), scale);
@@ -80,6 +103,60 @@ impl Chart {
         }
     }
 
+    pub(super) fn highlight(&mut self, ids: &[u32]) {
+        let all = ids.contains(&self.current);
+        for i in 0..self.rings.len() {
+            let (inner, rings) = self.rings.split_at_mut(i);
+            for seg in &mut rings[0] {
+                seg.selected = all
+                    || ids.contains(&seg.id)
+                    || seg.parent.is_some_and(|p| inner[p.ring][p.index].selected);
+            }
+        }
+    }
+
+    pub(super) fn prepare_reflow(&mut self, v: &View) {
+        let mut spans = Vec::new();
+        for seg in self.rings.iter().flatten() {
+            if seg.selected && seg.parent.is_none_or(|p| !self.get(p).selected) {
+                spans.push(seg.original);
+            }
+        }
+        self.removed = spans.iter().map(|(a, b)| b - a).sum();
+        let removed_before = |x: f32| spans.iter().map(|(a, b)| (x - a).clamp(0.0, b - a)).sum();
+        for seg in self.rings.iter_mut().flatten() {
+            seg.removed = (removed_before(seg.start), removed_before(seg.end));
+        }
+        self.palette.clear();
+        if let Some(first) = self.rings.first() {
+            self.palette.extend(
+                first
+                    .iter()
+                    .map(|s| (v.chart[s.source].path.clone(), s.color)),
+            );
+        }
+    }
+
+    pub(super) fn animate(&mut self, m: &Motion) {
+        let w = m.wave();
+        if self.wave == w {
+            return;
+        }
+        self.wave = w;
+        self.revision = self.revision.wrapping_add(1);
+        if w.phase == Phase::Done {
+            let t = ease((w.t - 0.18) / 0.82);
+            let scale = if self.removed >= TAU - 0.001 {
+                1.0
+            } else {
+                TAU / (TAU - t * self.removed)
+            };
+            for seg in self.rings.iter_mut().flatten() {
+                seg.start = (seg.original.0 - t * seg.removed.0) * scale;
+                seg.end = (seg.original.1 - t * seg.removed.1) * scale;
+            }
+        }
+    }
     pub fn get(&self, slot: Slot) -> &Segment {
         &self.rings[slot.ring][slot.index]
     }
@@ -262,7 +339,64 @@ impl Drawing<'_> {
                 strength *= 0.90;
             }
         }
-        BG.mix(color, alpha * strength)
+        let w = self.chart.wave;
+        if w.phase != Phase::Still {
+            let depth = (r - g.hole) / (g.radius - g.hole);
+            if seg.selected {
+                let warm = Color(255, 97, 118).mix(Color(255, 185, 114), 0.70 * (1.0 - depth));
+                let hot = Color(255, 243, 210);
+                let crest = |d: f32, width: f32| (1.0 - d.abs() / width).clamp(0.0, 1.0).powi(2);
+                match w.phase {
+                    Phase::Pick | Phase::Undo => {
+                        let head = if w.phase == Phase::Pick {
+                            w.t
+                        } else {
+                            1.0 - w.t
+                        };
+                        let dist = depth - 1.42 * head + 0.21;
+                        let glow = crest(dist, 0.42);
+                        color = color.mix(INK, 0.68 * glow);
+                        strength += (1.08 - strength) * glow;
+                    }
+                    Phase::Review | Phase::Cancel => {
+                        let q = if w.phase == Phase::Cancel {
+                            1.0 - w.t
+                        } else {
+                            w.t
+                        };
+                        let dist = depth - 1.45 * q + 0.22;
+                        let tint = (0.5 - dist * 3.0).clamp(0.0, 1.0);
+                        color = color.mix(warm, tint).mix(hot, crest(dist, 0.25));
+                        strength += tint * (0.99 - depth * 0.25 - strength);
+                    }
+                    Phase::Drain => {
+                        let d = 1.0 - w.t - depth;
+                        let glow = crest(d, 0.14);
+                        color = warm.mix(hot, glow);
+                        let lit = (0.5 + d * 24.0).clamp(0.0, 1.0);
+                        strength = (0.23 + lit * 0.77) * (1.0 - depth * 0.27) + 0.70 * glow;
+                    }
+                    Phase::Done => {
+                        strength = (1.0 - w.t * 3.0).max(0.0) * 0.46;
+                        color = warm;
+                    }
+                    _ => {}
+                }
+            } else if matches!(w.phase, Phase::Review | Phase::Drain | Phase::Cancel) {
+                let dim = match w.phase {
+                    Phase::Review => w.t,
+                    Phase::Cancel => 1.0 - w.t,
+                    _ => 1.0,
+                };
+                strength += dim * (0.42 / (1.0 + depth * 0.8) - strength);
+            } else if w.phase == Phase::Done {
+                let front = (depth - 1.5 * w.t + 0.24).abs();
+                let glow = (1.0 - front * 2.9).clamp(0.0, 1.0).powi(2);
+                strength = (0.42 + 0.58 * ease(w.t * 1.6)) / (1.0 + depth * 0.68);
+                color = color.mix(INK, glow * 0.53);
+            }
+        }
+        BG.mix(color, (alpha * strength).min(1.0))
     }
 
     fn block(&self, x: f32, y: f32) -> (char, Color, Color) {

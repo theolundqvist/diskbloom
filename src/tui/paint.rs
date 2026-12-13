@@ -134,6 +134,12 @@ impl Canvas {
         self.cells.resize(w * h, Cell::EMPTY);
     }
 
+    pub(super) fn erase(&mut self, x: usize, y: usize, w: usize, h: usize, bg: Color) {
+        for row in y..(y + h).min(self.h) {
+            let pos = row * self.w + x;
+            self.cells[pos..pos + w.min(self.w - x)].fill(Cell { bg, ..Cell::EMPTY });
+        }
+    }
     pub fn shade(&mut self, x: usize, y: usize, len: usize, color: Color) {
         if y < self.h && x < self.w {
             let start = y * self.w + x;

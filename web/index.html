@@ -168,20 +168,16 @@
     </div>
   </dialog>
 
-  <dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-warning">
-    <div class="dialog-head"><h2 id="delete-title">Delete permanently?</h2></div>
-    <p id="delete-summary"></p>
-    <p class="note" id="delete-warning">Folders include all their contents. This cannot be undone.</p>
+  <dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-summary">
+    <div class="dialog-head">
+      <h2 id="delete-title">Delete permanently?</h2>
+      <p id="delete-summary"></p>
+    </div>
     <div class="dialog-body" tabindex="0" role="region" aria-label="Paths to delete"><ul id="delete-paths"></ul></div>
     <form id="delete-form">
-      <label id="delete-prompt">Type <strong>DELETE</strong> to confirm
-        <input id="delete-phrase" autocomplete="off" autocorrect="off" spellcheck="false" autocapitalize="characters" required disabled>
-      </label>
-      <p id="countdown" role="status" hidden></p>
-      <div class="dialog-actions">
-        <button type="button" class="action close" id="cancel-delete"><kbd>Esc</kbd> Cancel</button>
-        <button type="submit" class="action danger" id="start-delete" disabled>Delete in 5s</button>
-      </div>
+      <button type="button" class="action close" id="cancel-delete" aria-keyshortcuts="Escape"><kbd>Esc</kbd> Cancel</button>
+      <p id="countdown" role="timer" hidden></p>
+      <button type="submit" class="action danger" id="start-delete" aria-keyshortcuts="Enter" disabled>Delete in 3s</button>
     </form>
   </dialog>
 
@@ -214,7 +210,7 @@
         <dt>Review collector</dt><dd><kbd>C</kbd></dd>
         <dt>Clear list in review · keep files</dt><dd><kbd>X</kbd></dd>
         <dt>Review for permanent deletion</dt><dd><kbd>D</kbd></dd>
-        <dt>Confirm · 5 seconds to cancel</dt><dd>Type DELETE, then <kbd>Enter</kbd></dd>
+        <dt>Start 3-second countdown</dt><dd><kbd>Enter</kbd></dd>
         <dt>Cancel deletion</dt><dd><kbd>Esc</kbd></dd>
         <dt>Clear search / close</dt><dd><kbd>Esc</kbd></dd>
       </dl>

@@ -1,5 +1,6 @@
 mod chart;
 mod layout;
+mod motion;
 mod paint;
 
 use std::io::{self, Write};
@@ -18,12 +19,13 @@ use crossterm::{
     terminal::{self, DisableLineWrap, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen},
 };
 
-use crate::cleanup::Plan;
+use crate::cleanup::{COUNTDOWN, Plan};
 use crate::model::{Entry, Query, View};
 use crate::session::{Session, State, stale};
 use chart::{Chart, Slot};
 pub(crate) use layout::bytes;
 use layout::{Layout, Zones};
+use motion::{Motion, Phase};
 use paint::Canvas;
 
 const SORTS: [&str; 4] = ["size", "name", "modified", "files"];
@@ -50,11 +52,7 @@ enum Hit {
 enum Popup {
     Help,
     Info(Entry),
-    Delete {
-        plan: Plan,
-        typed: String,
-        deadline: Option<Instant>,
-    },
+    Delete { plan: Plan, drawn: bool },
     Report(String),
 }
 
@@ -100,6 +98,7 @@ struct App<'a> {
     page: usize,
     wide: bool,
     pixels: bool,
+    motion: Motion,
     quit: bool,
 }
 
@@ -138,6 +137,7 @@ impl<'a> App<'a> {
             page: 1,
             wide: true,
             pixels: supports_graphics(),
+            motion: Motion::new(),
             quit: false,
         };
         app.restore_marks();
@@ -455,8 +455,10 @@ impl<'a> App<'a> {
             }
             let mut ids = self.mark_ids();
             ids.remove(pos);
+            let amount = self.marks[pos].bytes;
             if self.save_marks(Some(ids)) {
-                self.notify("Removed from list · files stay on disk");
+                self.chart.highlight(&[id]);
+                self.motion.play(Phase::Undo, amount);
             }
         } else {
             let before: u64 = self.marks.iter().map(|e| e.bytes).sum();
@@ -475,7 +477,8 @@ impl<'a> App<'a> {
             }
             if self.marks.iter().any(|e| e.id == id) {
                 let after: u64 = self.marks.iter().map(|e| e.bytes).sum();
-                self.notify(format!("+{} selected", bytes(after.saturating_sub(before))));
+                self.chart.highlight(&[id]);
+                self.motion.play(Phase::Pick, after.saturating_sub(before));
             } else {
                 self.notify("Already included");
             }
@@ -494,18 +497,31 @@ impl<'a> App<'a> {
         let ids = self.mark_ids();
         self.scroll = 0;
         self.popup = Some(match Plan::prepare(self.scan, &ids) {
-            Ok(plan) => Popup::Delete {
-                plan,
-                typed: String::new(),
-                deadline: None,
-            },
+            Ok(plan) => {
+                if self
+                    .view
+                    .ancestors
+                    .iter()
+                    .chain([&self.view.current])
+                    .any(|p| ids.contains(&p.id))
+                {
+                    self.chart.highlight(&[self.view.current.id]);
+                } else {
+                    self.chart.highlight(&ids);
+                }
+                self.motion
+                    .play(Phase::Review, self.marks.iter().map(|m| m.bytes).sum());
+                self.review = false;
+                self.mode = Mode::Split;
+                Popup::Delete { plan, drawn: false }
+            }
             Err(error) => Popup::Report(format!("Cannot delete: {error}")),
         });
     }
 
     fn deadline(&self) -> Option<Instant> {
         match &self.popup {
-            Some(Popup::Delete { deadline, .. }) => *deadline,
+            Some(Popup::Delete { plan, .. }) => plan.deadline,
             _ => None,
         }
     }
@@ -518,11 +534,21 @@ impl<'a> App<'a> {
         match plan.execute(self.scan) {
             Ok(outcome) => {
                 self.marks = outcome.remaining;
-                self.popup = Some(Popup::Report(outcome.message));
-                self.reset_root()?;
-                self.update(false)?;
+                if outcome.success {
+                    self.chart.prepare_reflow(&self.view);
+                    self.motion.receipt = outcome.message;
+                    self.motion.play(Phase::Done, self.motion.amount);
+                } else {
+                    self.motion.phase = Phase::Still;
+                    self.popup = Some(Popup::Report(outcome.message));
+                    self.reset_root()?;
+                    self.update(false)?;
+                }
             }
-            Err(error) => self.popup = Some(Popup::Report(format!("Delete failed: {error}"))),
+            Err(error) => {
+                self.motion.phase = Phase::Still;
+                self.popup = Some(Popup::Report(format!("Delete failed: {error}")));
+            }
         }
         Ok(())
     }
@@ -682,14 +708,17 @@ impl<'a> App<'a> {
 
     fn command(&mut self, key: KeyCode) -> io::Result<()> {
         use KeyCode::*;
-        if let Some(Popup::Delete {
-            typed, deadline, ..
-        }) = &mut self.popup
-        {
+        if self.motion.phase == Phase::Done {
+            if key == Char('q') {
+                self.quit = true;
+            }
+            return Ok(());
+        }
+        if let Some(Popup::Delete { drawn, plan }) = &mut self.popup {
             match key {
                 Esc => {
                     self.popup = None;
-                    self.notify("Deletion canceled");
+                    self.motion.play(Phase::Cancel, self.motion.amount);
                 }
                 Up => self.move_by(-1),
                 Down => self.move_by(1),
@@ -697,14 +726,10 @@ impl<'a> App<'a> {
                 PageDown => self.move_by(self.page as isize),
                 Home => self.scroll = 0,
                 End => self.scroll = usize::MAX,
-                Char('q') if deadline.is_some() => self.quit = true,
-                _ if deadline.is_some() => {}
-                Backspace => {
-                    typed.pop();
-                }
-                Char(c) if !c.is_control() && typed.len() < 7 => typed.push(c),
-                Enter if typed == "DELETE" => {
-                    *deadline = Some(Instant::now() + Duration::from_secs(5));
+                Char('q') => self.quit = true,
+                Enter if *drawn && plan.deadline.is_none() => {
+                    self.motion.play(Phase::Drain, self.motion.amount);
+                    plan.confirm(self.motion.start);
                 }
                 _ => {}
             }
@@ -762,6 +787,7 @@ impl<'a> App<'a> {
             Left | Esc | Char('h') if self.review => self.review = false,
             Char('x' | 'X') if self.review && self.marks_loaded && !self.marks.is_empty() => {
                 if self.save_marks(None) {
+                    self.motion.phase = Phase::Still;
                     self.notify("List cleared · files stay on disk");
                 }
             }
@@ -836,6 +862,22 @@ impl<'a> App<'a> {
     fn mouse(&mut self, mouse: MouseEvent, zones: &Zones) -> io::Result<bool> {
         use MouseEventKind::*;
         let hit = zones.pick(mouse.column as usize, mouse.row as usize, &self.chart);
+        if self.motion.phase == Phase::Done {
+            return Ok(false);
+        }
+        if matches!(self.popup, Some(Popup::Delete { .. })) {
+            match mouse.kind {
+                ScrollUp => self.move_by(-1),
+                ScrollDown => self.move_by(1),
+                Down(MouseButton::Left) => {
+                    if let Some(Hit::Key(key)) = hit {
+                        self.command(key)?;
+                    }
+                }
+                _ => return Ok(false),
+            }
+            return Ok(true);
+        }
         if matches!(mouse.kind, Up(_)) || (mouse.kind == Moved && self.hover == hit) {
             return Ok(false);
         }
@@ -978,12 +1020,31 @@ pub fn run(scan: &mut Session) -> io::Result<()> {
     let mut dirty = true;
     while !app.quit && !STOP.load(Ordering::Relaxed) {
         let now = Instant::now();
-        if app.deadline().is_some_and(|deadline| now >= deadline) {
+        if app.deadline().is_some_and(|deadline| now >= deadline) && !event::poll(Duration::ZERO)? {
             app.execute_delete()?;
             dirty = true;
         }
+        let drawing = app.motion.active();
+        if !drawing && matches!(app.motion.phase, Phase::Pick | Phase::Undo | Phase::Cancel) {
+            app.motion.phase = Phase::Still;
+            dirty = true;
+        }
+        if app.motion.phase == Phase::Done && !drawing {
+            app.motion.phase = Phase::Receipt;
+            app.motion.start = Instant::now();
+            app.reset_root()?;
+            app.update(false)?;
+            dirty = true;
+        }
+        if app.motion.phase == Phase::Receipt && app.motion.time() > 3.8 {
+            app.motion.phase = Phase::Still;
+            dirty = true;
+        }
+        if drawing && now >= app.motion.next {
+            dirty = true;
+        }
         if now >= refresh {
-            if matches!(app.popup, Some(Popup::Delete { .. })) {
+            if app.motion.phase == Phase::Done || matches!(app.popup, Some(Popup::Delete { .. })) {
                 dirty |= app.deadline().is_some();
             } else if app.view.scanning {
                 app.refresh()?;
@@ -1001,6 +1062,9 @@ pub fn run(scan: &mut Session) -> io::Result<()> {
         }
         if dirty {
             app.wide = metrics.w >= 72 && metrics.h >= 17;
+            app.motion.next =
+                Instant::now() + Duration::from_millis(if app.pixels { 42 } else { 30 });
+            app.chart.animate(&app.motion);
             let layout = Layout::new(&app, metrics);
             app.fit(layout.page())?;
             frame.reset(metrics.w, metrics.h);
@@ -1015,6 +1079,12 @@ pub fn run(scan: &mut Session) -> io::Result<()> {
                 &mut out,
             )?;
             frame.draw(&mut out, &last)?;
+            if let Some(Popup::Delete { drawn, .. }) = &mut app.popup
+                && !*drawn
+            {
+                // A buffered Enter from before the review frame cannot confirm it.
+                *drawn = metrics.w >= 22 && metrics.h >= 8 && !event::poll(Duration::ZERO)?;
+            }
             out.extend_from_slice(b"\x1b[?2026l");
             let mut stdout = io::stdout().lock();
             stdout.write_all(&out)?;
@@ -1030,6 +1100,11 @@ pub fn run(scan: &mut Session) -> io::Result<()> {
             refresh.saturating_duration_since(Instant::now())
         } else {
             Duration::from_millis(250)
+        };
+        let wait = if drawing {
+            wait.min(app.motion.next.saturating_duration_since(Instant::now()))
+        } else {
+            wait
         };
         if !event::poll(wait)? {
             continue;
@@ -1047,11 +1122,17 @@ pub fn run(scan: &mut Session) -> io::Result<()> {
             }
             Event::Resize(_, _) => {
                 metrics = layout::Metrics::read()?;
+                if let Some(Popup::Delete { drawn, .. }) = &mut app.popup {
+                    *drawn = false;
+                    if (metrics.w < 22 || metrics.h < 8) && app.deadline().is_some() {
+                        app.command(KeyCode::Esc)?;
+                    }
+                }
                 app.hover = None;
                 last = Canvas::default();
                 term.renderer.clear(&mut io::stdout())?;
             }
-            _ => dirty = false,
+            _ => dirty = matches!(app.popup, Some(Popup::Delete { drawn: false, .. })),
         }
     }
     Ok(())

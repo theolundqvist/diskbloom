@@ -2,7 +2,9 @@ use std::io;
 
 use crossterm::{event::KeyCode, terminal};
 
+use super::COUNTDOWN;
 use super::chart::{Chart, Geometry, Renderer};
+use super::motion::{Phase, ease};
 use super::paint::{
     BG, COLORS, Canvas, Color, FAINT, GOLD, INK, LINE, MINT, Rect, SUB, split_at_width, tail, width,
 };
@@ -107,7 +109,10 @@ impl Layout {
             w: span,
             h: (bottom + 1).saturating_sub(top),
         };
-        let chart_ok = !app.review && app.popup.is_none() && w >= 28 && h >= 13;
+        let chart_ok = !app.review
+            && matches!(app.popup, None | Some(Popup::Delete { .. }))
+            && w >= 28
+            && h >= 13;
         let (chart, list) = if chart_ok && app.mode == Mode::Chart {
             (Some(body), None)
         } else if chart_ok && app.mode == Mode::Split && app.wide {
@@ -189,7 +194,8 @@ impl Layout {
         if self.chart.is_none() || app.chart.first().is_none() {
             renderer.clear(out)?;
         }
-        if app.popup.is_some() {
+        let deleting = matches!(app.popup, Some(Popup::Delete { .. }));
+        if app.popup.is_some() && !deleting {
             self.popup(app, c, zones);
         } else {
             if !app.review {
@@ -205,15 +211,28 @@ impl Layout {
                         c.put(x, y, '│', LINE);
                     }
                 }
-                if let Some(y) = self.detail {
+                let crown = deleting && self.detail.is_some() && self.first >= self.top + 6;
+                if !crown && let Some(y) = self.detail {
                     self.stats(app, c, zones, area, y);
                 }
                 self.list_head(app, c, zones, area);
                 self.items(app, c, zones, area);
-                self.collector(app, c, zones, area);
+                if deleting {
+                    zones.reset();
+                    self.confirmation(app, c, zones, area, crown);
+                } else {
+                    self.collector(app, c, zones, area);
+                }
             }
         }
-        self.actions(app, c, zones);
+        if deleting || app.motion.phase == Phase::Done {
+            zones.plot = None;
+            if c.h >= 14 {
+                c.line(self.pad, self.footer - 1, c.w - self.pad * 2);
+            }
+        } else {
+            self.actions(app, c, zones);
+        }
         Ok(())
     }
 
@@ -403,14 +422,28 @@ impl Layout {
             let label = |c: &mut Canvas, y, n, s: &str, color, bold| {
                 c.center(g.rect.x + (g.rect.w - n) / 2, y, n, s, color, bold);
             };
-            let size = bytes(current.bytes);
-            label(c, middle, side, &size, INK, true);
+            let motion = &app.motion;
+            let (top, size, low, tint) = match motion.phase {
+                Phase::Drain => ("Deleting", motion.seconds(), "Esc cancel", RED),
+                Phase::Review => ("Selected", bytes(motion.amount), "", RED),
+                Phase::Done => ("Deleted", bytes(motion.amount), "", MINT),
+                Phase::Cancel if motion.active() => ("Kept", bytes(motion.amount), "", MINT),
+                Phase::Pick if motion.active() => {
+                    ("Added", format!("+{}", bytes(motion.amount)), "", MINT)
+                }
+                _ => (current.name.as_str(), bytes(current.bytes), up, INK),
+            };
+            label(c, middle, side, &size, tint, true);
             let offset = if g.rect.h.is_multiple_of(2) { 2.0 } else { 1.5 };
             let inner = (g.hole - 0.25).powi(2) - (self.screen.aspect * offset).powi(2);
             if inner > 5.0 {
                 let n = (inner.sqrt() * 2.0) as usize;
-                label(c, middle - 1, n, &current.name, SUB, false);
-                label(c, middle + 1, n, up, up_color, false);
+                if width(top) <= n || tint == INK {
+                    label(c, middle - 1, n, top, SUB, false);
+                }
+                if width(low) <= n {
+                    label(c, middle + 1, n, low, up_color, false);
+                }
             }
         } else {
             let desc = if app.view.scanning {
@@ -654,23 +687,34 @@ impl Layout {
             let Some(entry) = app.row(i) else { continue };
             let y = self.first + (i - cur.top) * step;
             let x = area.x;
-            let color = if app.review {
+            let marked = app.review || app.marks.iter().any(|e| e.id == entry.id);
+            let deleting = marked && matches!(app.motion.phase, Phase::Review | Phase::Drain);
+            let color = if deleting {
+                RED
+            } else if app.review {
                 COLORS[i % COLORS.len()]
             } else {
                 app.chart
                     .find(entry.id)
                     .map_or(FAINT, |s| app.chart.get(s).color)
             };
-            let marked = app.review || app.marks.iter().any(|e| e.id == entry.id);
             let focused = selected == Some(entry.id) || family == Some(entry.id);
-            if focused {
+            if focused || deleting {
                 c.shade(x - 1, y, end - x + 2, BG.mix(color, 0.13));
+                if app.motion.phase == Phase::Pick && app.motion.active() && marked {
+                    let p = app.motion.time() / 0.46;
+                    for col in x - 1..=end {
+                        let t = (col + 1 - x) as f32 / (end + 1 - x) as f32;
+                        let glow = (1.0 - (t - p * 1.35 + 0.15).abs() * 4.0).clamp(0.0, 1.0);
+                        c.shade(col, y, 1, BG.mix(color, 0.13 + glow * 0.19));
+                    }
+                }
             }
             c.put(
                 x,
                 y,
                 if marked { '✓' } else { '■' },
-                if marked { MINT } else { color },
+                if marked && !deleting { MINT } else { color },
             );
             zones.add(x - 1, y, end - x + 2, Hit::Row(i));
             zones.add(x - 1, y, 3, Hit::Mark(i));
@@ -764,11 +808,191 @@ impl Layout {
         }
     }
 
+    fn confirmation(
+        &self,
+        app: &mut App,
+        c: &mut Canvas,
+        zones: &mut Zones,
+        area: Rect,
+        crown: bool,
+    ) {
+        let w = area.w;
+        let x = area.x;
+        let m = &app.motion;
+        let on = m.phase == Phase::Drain;
+        let color = RED;
+        let short = w < 39;
+        let pad = if short { 1 } else { 2 };
+        let space = w - 2 * pad;
+        let end = x + w - pad;
+        let left = x + pad;
+        let total = bytes(m.amount);
+        let mut lines = 0;
+        let mut paths = [""; 8];
+        let limit = paths.len().min(self.bottom - self.top - 2);
+        for entry in &app.marks {
+            let mut rest = entry.path.as_str();
+            while !rest.is_empty() {
+                let (line, more) = split_at_width(rest, space);
+                if lines < app.scroll.saturating_add(limit) {
+                    paths[lines % limit] = line;
+                }
+                lines += 1;
+                rest = more;
+            }
+        }
+        let rows = limit.min(lines);
+        app.scroll = app.scroll.min(lines - rows);
+        let bottom = if crown {
+            self.top + rows + 1
+        } else {
+            self.bottom
+        };
+        let head = bottom - rows - 1;
+        let track = if crown { bottom + 1 } else { head - 1 };
+        let fade = if on || !m.active() {
+            1.0
+        } else {
+            ease(m.time() / 0.22)
+        };
+        let bg = if crown {
+            BG
+        } else {
+            BG.mix(color, 0.072 * fade)
+        };
+        c.erase(x - 1, head, area.w + 2, rows + 2, bg);
+        c.erase(x - 1, track, area.w + 2, 1, BG);
+        if crown {
+            c.erase(x - 1, self.bottom, w + 2, 1, BG);
+        }
+        let title = if on {
+            if self.chart.is_some() && app.chart.first().is_some() {
+                format!("Deleting {total}")
+            } else {
+                format!("Deleting in {}", m.seconds())
+            }
+        } else if short {
+            "Delete forever?".to_string()
+        } else {
+            "Delete permanently?".to_string()
+        };
+        let title_color = BG.mix(color, 0.5 + 0.5 * fade);
+        c.title(left, head, space, &title, title_color);
+        if (!on || self.chart.is_none() || app.chart.first().is_none())
+            && width(&title) + width(&total) < space
+        {
+            c.right(end, head, space, &total, INK);
+        }
+        for i in 0..rows {
+            let s = paths[(app.scroll + i) % limit];
+            let a = if on || !m.active() {
+                1.0
+            } else {
+                ease((m.time() - 0.045 * (i + 1) as f32) / 0.15)
+            };
+            c.text(left, head + 1 + i, space, s, BG.mix(INK, 0.28 + 0.68 * a));
+        }
+        let confirm;
+        let action = if on {
+            "Esc Cancel"
+        } else {
+            confirm = if short {
+                format!("↵ Delete {}s", COUNTDOWN.as_secs())
+            } else {
+                format!("↵ Delete in {}s", COUNTDOWN.as_secs())
+            };
+            &confirm
+        };
+        let at = if !on && !crown {
+            left
+        } else {
+            end - width(action)
+        };
+        c.title(
+            at,
+            bottom,
+            space,
+            action,
+            if on { INK } else { title_color },
+        );
+        zones.add(
+            at,
+            bottom,
+            width(action),
+            Hit::Key(if on { KeyCode::Esc } else { KeyCode::Enter }),
+        );
+        if !on {
+            let cancel = if short { "Esc" } else { "Esc Cancel" };
+            let x = if crown { left } else { end - width(cancel) };
+            c.text(x, bottom, space, cancel, BG.mix(INK, 0.45 + fade * 0.55));
+            zones.add(x, bottom, width(cancel), Hit::Key(KeyCode::Esc));
+        }
+        if lines > rows {
+            let indicator = format!("↑↓ {}–{} / {lines}", app.scroll + 1, app.scroll + rows);
+            c.right(
+                c.w - self.pad,
+                self.footer,
+                c.w - 2 * self.pad,
+                &indicator,
+                SUB,
+            );
+        }
+        let p = if on { 1.0 - m.wave().t } else { fade };
+        for i in 0..w {
+            let t = (i as f32 + 0.5) / w as f32;
+            let u = (t - 0.5).abs() * 2.0;
+            let bar = color.mix(Color(255, 190, 124), u);
+            let fg = if u <= p {
+                bar.mix(INK, (1.0 - (p - u) * 13.0).max(0.0))
+            } else {
+                LINE
+            };
+            c.put(x + i, track, if u <= p { '━' } else { '─' }, fg);
+        }
+    }
     fn collector(&self, app: &App, c: &mut Canvas, zones: &mut Zones, area: Rect) {
         let y = self.bottom;
         let mut end = area.x + area.w;
         if c.h >= 22 && self.list.is_some() {
             c.line(area.x, y - 1, area.w);
+        }
+        let m = &app.motion;
+        if m.phase == Phase::Done || (m.phase == Phase::Receipt && app.marks.is_empty()) {
+            let msg = format!("✓  {}", m.receipt);
+            c.title(area.x, y, area.w, &msg, MINT);
+            if m.phase == Phase::Done && c.h >= 22 {
+                let t = m.wave().t;
+                for i in 0..area.w {
+                    let q = (i as f32 / area.w as f32 - 0.5).abs() * 2.0;
+                    let l = (1.0 - (q - t * 1.46 + 0.23).abs() * 2.3).clamp(0., 1.);
+                    c.put(area.x + i, y - 1, '━', LINE.mix(MINT, l));
+                }
+            }
+            return;
+        }
+        if c.h >= 22 && !app.marks.is_empty() {
+            let amount = collected(app).max(1) as f32;
+            let p = if m.phase == Phase::Pick && m.active() {
+                ease(m.time() / 0.44)
+            } else {
+                1.0
+            };
+            let mut start = 0;
+            let mut part = 0.;
+            for entry in &app.marks {
+                let color = app
+                    .chart
+                    .find(entry.id)
+                    .map_or(MINT, |slot| app.chart.get(slot).color);
+                part += entry.bytes as f32 / amount;
+                let end = (part * area.w as f32).round() as usize;
+                for i in start..end.min(area.w) {
+                    let t = (i as f32 + 0.5) / area.w as f32;
+                    let light = (1.0 - (p * 1.28 - 0.14 - t).abs() * 7.0).clamp(0., 1.);
+                    c.put(area.x + i, y - 1, '━', LINE.mix(color, 0.6).mix(INK, light));
+                }
+                start = end;
+            }
         }
         if !app.marks.is_empty() {
             let at = end - 8;
@@ -797,7 +1021,8 @@ impl Layout {
         let color = if app.marks.is_empty() { SUB } else { MINT };
         let stop = c.right(end, y, room, &label, color);
         let mut start = area.x;
-        if !app.review && stop >= start + 20 {
+        let anim = matches!(m.phase, Phase::Cancel | Phase::Pick | Phase::Undo) && m.active();
+        if !app.review && !anim && stop >= start + 20 {
             start = c.text(start, y, 9, "Collector", SUB) + 2;
         }
         let caption = match (app.review, stop - start) {
@@ -807,7 +1032,16 @@ impl Layout {
             (false, _) => "C Review",
         };
         start = c.title(start, y, stop - start, caption, MINT);
-        if app.count() > self.rows && stop > start + 11 {
+        if anim && stop > start + 10 {
+            let msg = match m.phase {
+                Phase::Cancel => "Canceled".to_string(),
+                Phase::Undo => format!("−{}", bytes(m.amount)),
+                _ => format!("+{}", bytes(m.amount)),
+            };
+            let a = if m.phase == Phase::Cancel { 1.0 } else { 1.35 };
+            let alpha = ease(m.time() / 0.16) * ease((a - m.time()) / 0.28);
+            c.center(start, y, stop - start, &msg, BG.mix(INK, alpha), true);
+        } else if app.count() > self.rows && stop > start + 11 {
             let indicator = format!(
                 "{} / {}",
                 number((app.cursor().index + 1) as u64),
@@ -825,17 +1059,7 @@ impl Layout {
             c.line(self.pad, self.footer - 1, c.w - self.pad * 2);
         }
         let actions: &[(&str, &str, KeyCode)] = match &app.popup {
-            Some(Popup::Delete {
-                typed, deadline, ..
-            }) => {
-                if deadline.is_some() {
-                    &[("Esc", "Cancel", Esc)]
-                } else if typed == "DELETE" {
-                    &[("Esc", "Cancel", Esc), ("↵", "Confirm", Enter)]
-                } else {
-                    &[("Esc", "Cancel", Esc), ("↑↓", "Scroll", Down)]
-                }
-            }
+            Some(Popup::Delete { .. }) => unreachable!(),
             Some(Popup::Help | Popup::Report(_)) => &[
                 ("Esc", "Close", Esc),
                 ("↑", "Up", Up),
@@ -932,81 +1156,7 @@ impl Layout {
         let x = (c.w - span) / 2;
         let mut lines = Vec::new();
         let title = match app.popup.as_ref().unwrap() {
-            Popup::Delete {
-                typed, deadline, ..
-            } => {
-                let y = self.top;
-                c.title(x, y, span, "Delete permanently?", RED);
-                if span >= 49 {
-                    let summary = format!(
-                        "{} · {} selected",
-                        count(app.marks.len() as u64, "path"),
-                        bytes(collected(app))
-                    );
-                    c.right(x + span, y, span - 21, &summary, INK);
-                }
-                let warning = if span >= 58 {
-                    "Folders include all contents. This cannot be undone."
-                } else if span >= 32 {
-                    "Folders include all contents."
-                } else {
-                    "Folders + contents"
-                };
-                c.text(x, y + 1, span, warning, SUB);
-                let first = y + 2 + usize::from(self.spacious);
-                let rows = self.bottom - first - 1;
-                let mut paths = Vec::new();
-                for entry in &app.marks {
-                    let mut rest = entry.path.as_str();
-                    let mut first_line = true;
-                    while !rest.is_empty() {
-                        let (line, more) = split_at_width(rest, span - 2);
-                        paths.push((first_line, line));
-                        rest = more;
-                        first_line = false;
-                    }
-                }
-                app.scroll = app.scroll.min(paths.len().saturating_sub(rows));
-                for (i, &(start, line)) in paths.iter().skip(app.scroll).take(rows).enumerate() {
-                    if start {
-                        c.put(x, first + i, '•', RED);
-                    }
-                    c.text(x + 2, first + i, span - 2, line, INK);
-                }
-                if paths.len() > rows {
-                    let position = format!("↑↓ {} / {}", app.scroll + 1, paths.len());
-                    c.right(x + span, self.bottom - 1, span, &position, SUB);
-                }
-                if let Some(deadline) = deadline {
-                    let seconds = deadline
-                        .saturating_duration_since(std::time::Instant::now())
-                        .as_millis()
-                        .div_ceil(1000);
-                    c.title(
-                        x,
-                        self.bottom,
-                        span,
-                        &format!("Deleting in {seconds}s…"),
-                        RED,
-                    );
-                } else {
-                    let at = c.title(x, self.bottom, 13, "Type DELETE: ", RED);
-                    let end = c.text(at, self.bottom, span - 13, typed, INK);
-                    if end < x + span {
-                        c.put(end, self.bottom, '▏', MINT);
-                    }
-                    if span >= 54 {
-                        c.right(
-                            x + span,
-                            self.bottom,
-                            span - 23,
-                            "Enter starts a 5s cancel window",
-                            SUB,
-                        );
-                    }
-                }
-                return;
-            }
+            Popup::Delete { .. } => unreachable!(),
             Popup::Report(message) => {
                 for line in message.lines() {
                     lines.push(("", line.to_owned()));
@@ -1222,11 +1372,11 @@ const HELP: &[(&str, &str)] = &[
     ("Backspace", "Collect · remove from the list in review"),
     ("C", "Review the saved collector · Esc returns to browsing"),
     ("X  in review", "Clear list only · files stay on disk"),
-    ("D", "Review for permanent deletion · type DELETE, Enter"),
     (
-        "Esc",
-        "Cancel deletion, including during the 5-second countdown",
+        "D",
+        "Review permanent deletion · Enter starts the 3-second countdown",
     ),
+    ("Esc", "Cancel deletion during review or countdown"),
     (
         "↑ ↓  or  k j",
         "Move through entries or around the focused ring",

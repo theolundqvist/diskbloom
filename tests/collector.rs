@@ -100,12 +100,15 @@ impl Browser {
         id
     }
 
-    fn confirm_path(&self, id: u64) -> String {
-        let ticket = self.request("POST", &format!("prepare?ids={id}"), 200);
-        format!(
-            "delete?ticket={}&confirm=DELETE",
-            ticket["ticket"].as_str().unwrap()
-        )
+    fn prepare(&self, id: u64) -> String {
+        let plan = self.request("POST", &format!("prepare?ids={id}"), 200);
+        assert_eq!(plan["countdown_ms"], 3000);
+        plan["ticket"].as_str().unwrap().to_owned()
+    }
+
+    fn confirm_path(&self, review: &str) -> String {
+        let confirmed = self.request("POST", &format!("confirm?ticket={review}"), 200);
+        format!("delete?ticket={}", confirmed["ticket"].as_str().unwrap())
     }
 }
 
@@ -124,7 +127,7 @@ fn saved_paths_survive_reindex_but_not_replacement_and_clear_does_not_delete() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "original");
     let id = browser.save("archive");
     browser.request("POST", "prepare?ids=0", 422);
-    let delete = browser.confirm_path(id);
+    let delete = browser.confirm_path(&browser.prepare(id));
     browser.request("POST", &delete, 422);
     let key = std::mem::take(&mut browser.key);
     browser.request("POST", &format!("prepare?ids={id}"), 403);
@@ -145,7 +148,7 @@ fn irreversible_cleanup_rechecks_the_whole_selection_and_never_follows_a_link() 
     let outside = tmp.path().join("keep");
     fs::write(&outside, "untouched").unwrap();
     let mut cases = Vec::new();
-    for name in ["unchanged", "changed"] {
+    for name in ["unchanged", "changed", "still reviewing"] {
         let root = tmp.path().join(name);
         let folder = root.join("archive");
         fs::create_dir_all(folder.join("nested")).unwrap();
@@ -153,19 +156,26 @@ fn irreversible_cleanup_rechecks_the_whole_selection_and_never_follows_a_link() 
         symlink(&outside, folder.join("link")).unwrap();
         let browser = Browser::open(&root);
         let id = browser.save("archive");
-        let confirm = browser.confirm_path(id);
-        cases.push((browser, folder, confirm));
+        let ticket = browser.prepare(id);
+        cases.push((browser, folder, ticket));
     }
-    let (modified, folder, confirm) = cases.pop().unwrap();
+    let (review, untouched, ticket) = cases.pop().unwrap();
+    let (modified, folder, changed_ticket) = cases.pop().unwrap();
+    let (browser, original, original_ticket) = cases.pop().unwrap();
+    let delete = browser.confirm_path(&original_ticket);
+    let confirm = modified.confirm_path(&changed_ticket);
     fs::write(folder.join("nested/new"), "created during countdown").unwrap();
-    thread::sleep(Duration::from_secs(5));
+    thread::sleep(Duration::from_secs(3));
+    let just_confirmed = review.confirm_path(&ticket);
+    review.request("POST", &just_confirmed, 422);
+    assert!(untouched.join("nested/data").exists());
     modified.request("POST", &confirm, 422);
     assert!(folder.join("nested/data").exists() && folder.join("nested/new").exists());
-    let (browser, folder, confirm) = cases.pop().unwrap();
-    let result = browser.request("POST", &confirm, 200);
+    let result = browser.request("POST", &delete, 200);
+    assert_eq!(result["success"], true);
     assert_eq!(result["remaining"], serde_json::json!([]));
-    assert!(!folder.exists());
+    assert!(!original.exists());
     assert_eq!(fs::read_to_string(outside).unwrap(), "untouched");
     assert_eq!(browser.completed_view()["total"], 0);
-    browser.request("POST", &confirm, 409);
+    browser.request("POST", &delete, 409);
 }

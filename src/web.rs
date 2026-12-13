@@ -1,11 +1,11 @@
-use crate::cleanup::{Plan, nonce};
+use crate::cleanup::{COUNTDOWN, Plan, nonce};
 use crate::model::{Query, View};
 use crate::session::{Session, State};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Cursor};
 use std::net::Ipv4Addr;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
@@ -119,7 +119,7 @@ struct Browser {
     key: String,
     epoch: String,
     revisions: HashMap<String, u64>,
-    pending: Option<(String, Plan, Instant)>,
+    pending: Option<(String, Plan)>,
     refreshing: bool,
 }
 
@@ -127,7 +127,6 @@ struct Browser {
 #[serde(deny_unknown_fields)]
 struct Confirmation {
     ticket: String,
-    confirm: String,
 }
 
 fn handle(
@@ -157,7 +156,10 @@ fn handle(
     let epoch = &browser.epoch;
     let revisions = &mut browser.revisions;
     if request.method() == &Method::Post
-        && matches!(path, "/api/saved" | "/api/prepare" | "/api/delete")
+        && matches!(
+            path,
+            "/api/saved" | "/api/prepare" | "/api/confirm" | "/api/delete"
+        )
     {
         if get("X-Diskbloom") != Some("1")
             || get("X-Diskbloom-Key") != Some(&browser.key)
@@ -174,15 +176,26 @@ fn handle(
         if request.body_length().unwrap_or(0) != 0 || get("Transfer-Encoding").is_some() {
             return fail(request, 400, "Unexpected request body");
         }
-        if path == "/api/delete" {
+        if matches!(path, "/api/confirm" | "/api/delete") {
             let Ok(input) = serde_urlencoded::from_str::<Confirmation>(query) else {
-                return fail(request, 400, "Confirm with DELETE");
+                return fail(request, 400, "Expected a review ticket");
             };
-            let Some((ticket, plan, expires)) = browser.pending.take() else {
+            let Some((ticket, mut plan)) = browser.pending.take() else {
                 return fail(request, 403, "Review the collector again");
             };
-            if input.confirm != "DELETE" || input.ticket != ticket || Instant::now() >= expires {
+            let now = Instant::now();
+            if input.ticket != ticket || now >= plan.expires {
                 return fail(request, 403, "Review the collector again");
+            }
+            if path == "/api/confirm" {
+                if plan.deadline.is_some() {
+                    return fail(request, 403, "Review the collector again");
+                }
+                plan.confirm(now);
+                let ticket = nonce()?;
+                let result = serde_json::json!({ "ticket": ticket });
+                browser.pending = Some((ticket, plan));
+                return json(request, &result);
             }
             let next_epoch = nonce()?;
             return match plan.execute(scan) {
@@ -208,8 +221,9 @@ fn handle(
                 Err(e) => return fail(request, 422, &e.to_string()),
             };
             let ticket = nonce()?;
-            let result = serde_json::json!({ "ticket": ticket });
-            browser.pending = Some((ticket, plan, Instant::now() + Duration::from_secs(600)));
+            let result =
+                serde_json::json!({ "ticket": ticket, "countdown_ms": COUNTDOWN.as_millis() });
+            browser.pending = Some((ticket, plan));
             return json(request, &result);
         }
         if let Some((key, seq)) = writer
@@ -307,9 +321,9 @@ pub fn serve(mut scan: Session, port: u16) -> io::Result<()> {
         browser.key
     );
     loop {
-        let request = if let Some((_, _, expires)) = &browser.pending {
+        let request = if let Some((_, plan)) = &browser.pending {
             let Some(request) =
-                server.recv_timeout(expires.saturating_duration_since(Instant::now()))?
+                server.recv_timeout(plan.expires.saturating_duration_since(Instant::now()))?
             else {
                 browser.pending = None;
                 continue;

@@ -10,6 +10,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+pub(crate) const COUNTDOWN: Duration = Duration::from_secs(3);
+
 pub(crate) fn nonce() -> io::Result<String> {
     let mut bytes = [0; 24];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -18,6 +20,7 @@ pub(crate) fn nonce() -> io::Result<String> {
 
 #[derive(Serialize)]
 pub(crate) struct Outcome {
+    pub success: bool,
     pub remaining: Vec<Entry>,
     pub message: String,
 }
@@ -26,7 +29,8 @@ pub(crate) struct Plan {
     ids: Vec<u32>,
     targets: Vec<Target>,
     mount: Mount,
-    prepared: Instant,
+    pub expires: Instant,
+    pub deadline: Option<Instant>,
 }
 
 struct Target {
@@ -228,14 +232,18 @@ impl Plan {
             ids: ids.to_vec(),
             targets,
             mount,
-            prepared: Instant::now(),
+            expires: Instant::now() + Duration::from_secs(600),
+            deadline: None,
         })
     }
 
+    pub(crate) fn confirm(&mut self, now: Instant) {
+        self.deadline = Some(now + COUNTDOWN);
+    }
+
     pub(crate) fn execute(self, scan: &mut Session) -> io::Result<Outcome> {
-        if self.prepared.elapsed() < Duration::from_secs(5)
-            || self.prepared.elapsed() > Duration::from_secs(600)
-        {
+        let now = Instant::now();
+        if self.deadline.is_none_or(|deadline| now < deadline) || now >= self.expires {
             return Err(io::Error::other("Review expired or countdown incomplete"));
         }
         let entries = scan.check_saved(&self.ids)?;
@@ -262,6 +270,7 @@ impl Plan {
             }
             removed += 1;
         }
+        let mut success = failed.is_none();
         let mut message = format!("Deleted {removed} of {}", self.targets.len());
         if let Some(reason) = failed {
             message.push_str(&format!(" · {reason}"));
@@ -280,11 +289,19 @@ impl Plan {
             .collect();
         match scan.save(remaining.iter().map(|e| e.id).collect()) {
             Ok(saved) => remaining = saved,
-            Err(e) => message.push_str(&format!(" · Could not save list: {e}")),
+            Err(e) => {
+                success = false;
+                message.push_str(&format!(" · Could not save list: {e}"));
+            }
         }
         if let Err(e) = scan.refresh_after_delete() {
+            success = false;
             message.push_str(&format!(" · Refresh failed: {e}"));
         }
-        Ok(Outcome { remaining, message })
+        Ok(Outcome {
+            success,
+            remaining,
+            message,
+        })
     }
 }

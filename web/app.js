@@ -122,7 +122,7 @@ const map = (() => {
   const clamp = (v, max) => Math.min(max, Math.max(0, v));
   const rgb = (a, b, t) => `rgb(${mix(a[0], b[0], t) | 0},${mix(a[1], b[1], t) | 0},${mix(a[2], b[2], t) | 0})`;
   let scene, animation, focus, frame, width, height, radius, gap;
-  let pointer, hovered, tipWidth, tipHeight;
+  let pointer, hovered, tipWidth, tipHeight, wave;
 
   function layout(data) {
     const arcs = new Map(), branches = new Map();
@@ -201,7 +201,7 @@ const map = (() => {
     return { start: performance.now(), duration: before.id === after.id ? 280 : 475, steps, fromHub: before.hub };
   }
 
-  function segment(start, end, inner, outer, fill, active) {
+  function segment(start, end, inner, outer, fill, active, glow) {
     const span = end - start;
     if (span * outer < .25 || outer - inner < .4) return;
     const width = Math.min(gap, span * inner * .31, (outer - inner) * .25);
@@ -221,6 +221,10 @@ const map = (() => {
     ctx.lineWidth = round * 2;
     ctx.fill();
     ctx.stroke();
+    if (glow) {
+      ctx.fillStyle = glow;
+      ctx.fill();
+    }
   }
 
   function dial() {
@@ -245,6 +249,141 @@ const map = (() => {
     $('hub').style.setProperty('--diameter', `${r * 2}px`);
   }
 
+  const titles = { pick: 'Added', undo: 'Kept', review: 'Selected', drain: 'Deleting', cancel: 'Kept', done: 'Deleted' };
+  const durations = { pick: 680, undo: 550, cancel: 570, done: 760 };
+  const label = el('span'), metric = el('strong'), hint = el('small', '', 'Esc cancel');
+  const coral = [255, 153, 113], rose = [187, 64, 93];
+
+  function clock(text) {
+    metric.textContent = text;
+    hint.hidden = compact.matches || !text;
+  }
+
+  function clearWave() {
+    clearTimeout(wave.timer);
+    wave = null;
+    label.remove();
+    metric.remove();
+    hint.remove();
+    $('hub-name').hidden = $('hub-size').hidden = $('hub-up').hidden = false;
+    schedule();
+  }
+
+  function markWave() {
+    const ids = new Set(wave.entries.map(entry => entry.id));
+    const all = ids.has(scene.id) || view.ancestors.some(entry => ids.has(entry.id));
+    wave.inner = radius;
+    wave.outer = 0;
+    for (const arc of scene.arcs.values()) {
+      arc.marked = all || arc.parent?.marked || ids.has(arc.item.id);
+      if (arc.marked) {
+        wave.inner = Math.min(wave.inner, arc.inner);
+        wave.outer = Math.max(wave.outer, arc.outer);
+      }
+    }
+    if (wave.phase === 'done') planRelease(all);
+  }
+
+  function planRelease(all) {
+    // A collected descendant can be below the last visible ring.
+    const losses = new Map();
+    const prefix = view.current.path === '/' ? '/' : `${view.current.path}/`;
+    let bytes = all ? 0 : view.current.bytes;
+    for (const entry of wave.entries) {
+      if (!entry.path.startsWith(prefix)) continue;
+      bytes -= entry.bytes;
+      let slash = entry.path.indexOf('/', prefix.length);
+      for (let depth = 1; slash !== -1 && depth < scene.bounds.length; depth++) {
+        const path = entry.path.slice(0, slash);
+        losses.set(path, (losses.get(path) || 0) + entry.bytes);
+        slash = entry.path.indexOf('/', slash + 1);
+      }
+    }
+    const scale = bytes > 0 ? turn / bytes : 0;
+    const cursor = [0];
+    for (const arc of scene.arcs.values()) {
+      const remaining = arc.marked ? 0 : Math.max(0, arc.item.bytes - (losses.get(arc.item.path) || 0));
+      arc.toStart = cursor[arc.depth];
+      arc.toEnd = Math.min(arc.parent?.toEnd ?? turn, arc.toStart + remaining * scale);
+      cursor[arc.depth] = arc.toEnd;
+      cursor[arc.depth + 1] = arc.toStart;
+    }
+  }
+
+  function tide(phase, entries, value = 0) {
+    clearTimeout(wave?.timer);
+    wave?.resolve?.();
+    const picking = phase === 'pick' || phase === 'undo';
+    const locked = !picking && phase !== 'cancel';
+    const amount = picking ? (phase === 'pick' ? '+' : '−') + size(value) :
+      size(entries.reduce((sum, entry) => sum + entry.bytes, 0));
+    const deadline = phase === 'drain' ? value : 0;
+    const duration = deadline ? deletion.duration : durations[phase];
+    const start = deadline ? deadline - duration : performance.now();
+    wave = { phase, entries, locked, start, duration };
+    if (locked) {
+      leave();
+      animation = null;
+      setHub(scene.hub);
+    } else wave.timer = setTimeout(clearWave, duration);
+    $('hub-name').hidden = $('hub-size').hidden = $('hub-up').hidden = true;
+    label.textContent = titles[phase];
+    metric.style.color = phase === 'review' || phase === 'drain' ? 'var(--red)' : 'var(--mint)';
+    metric.textContent = amount;
+    hint.hidden = true;
+    if (!label.isConnected) $('hub').append(label, metric, hint);
+    markWave();
+    schedule();
+    if (phase === 'done') {
+      if (reducedMotion.matches || document.hidden) return Promise.resolve();
+      return new Promise(resolve => { wave.resolve = resolve; });
+    }
+  }
+
+  function release(t) {
+    const p = .5 - .5 * Math.cos(Math.PI * t);
+    const fade = Math.max(0, 1 - t * 5), light = mix(.32, 1, clamp(t * 2, 1));
+    for (const arc of scene.arcs.values()) {
+      if (arc.marked && !fade) continue;
+      ctx.globalAlpha = arc.marked ? fade : light;
+      segment(mix(arc.start, arc.toStart, p), mix(arc.end, arc.toEnd, p),
+        arc.inner, arc.outer, arc.marked ? '#45202a' : arc.base, false);
+    }
+    ctx.globalAlpha = 1;
+    if (t === 1) wave.resolve?.();
+  }
+
+  function ripple(t) {
+    const { phase, inner, outer } = wave;
+    const drain = phase === 'drain';
+    const cancel = phase === 'cancel';
+    if (!wave.locked && t === 1) return;
+    const ink = ctx.createRadialGradient(0, 0, inner, 0, 0, outer);
+    const stop = (at, color) => ink.addColorStop(clamp(at, 1), color);
+    if (phase === 'review' || (drain && reducedMotion.matches)) {
+      stop(0, '#ff9971');
+      stop(1, '#bb405d');
+    } else if (drain || cancel) {
+      const edge = cancel ? 1.12 - 2.2 * t : 1.08 - 1.04 * (.5 * t + .5 * t * t * (3 - 2 * t));
+      stop(0, '#ff9971');
+      stop(edge - .09, rgb(coral, rose, clamp(edge - .09, 1)));
+      stop(edge, '#ffe6cb');
+      stop(edge + .08, cancel ? '#ffe6cb00' : '#49232d');
+      stop(1, cancel ? '#ffe6cb00' : '#331b27');
+    } else {
+      const edge = phase === 'pick' ? 1.6 * t - .15 : 1.15 - 1.6 * t;
+      stop(edge - .24, '#ffffff00');
+      stop(edge, '#ffffffad');
+      stop(edge + .24, '#ffffff00');
+    }
+    return ink;
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) wave?.resolve?.();
+  });
+  reducedMotion.addEventListener('change', () => { if (wave) schedule(); });
+
   function paint(now) {
     ctx.clearRect(-height / 2, -width / 2, height, width);
     dial();
@@ -265,18 +404,35 @@ const map = (() => {
     }
     if (pointer) hover();
     frame = 0;
-    for (const arc of scene.arcs.values()) {
-      const active = arc === focus;
-      const fill = active ? arc.lit : focus && focus.top !== arc.top ? arc.faded : arc.base;
-      segment(arc.start, arc.end, arc.inner, arc.outer, fill, active);
+    let ink;
+    if (wave && (wave.outer > wave.inner || wave.phase === 'done')) {
+      const t = !wave.duration || reducedMotion.matches ? 1 : clamp((now - wave.start) / wave.duration, 1);
+      if (t < 1) schedule();
+      if (wave.phase === 'done') return release(t);
+      ink = ripple(t);
     }
+    for (const arc of scene.arcs.values()) {
+      if (wave?.locked) {
+        ctx.globalAlpha = arc.marked ? 1 : .32;
+        segment(arc.start, arc.end, arc.inner, arc.outer, arc.marked ? ink : arc.base, false);
+      } else {
+        const active = arc === focus;
+        const fill = active ? arc.lit : focus && focus.top !== arc.top ? arc.faded : arc.base;
+        segment(arc.start, arc.end, arc.inner, arc.outer, fill, active, arc.marked && ink);
+      }
+    }
+    ctx.globalAlpha = 1;
   }
 
   function update(animate) {
     const before = scene;
     scene = layout(view);
     focus = null;
-    animation = animate && before && !reducedMotion.matches ? transition(before, scene) : null;
+    if (wave) {
+      if (!wave.locked && before.id !== scene.id) clearWave();
+      else markWave();
+    }
+    animation = animate && before && !wave?.locked && !reducedMotion.matches ? transition(before, scene) : null;
     if (animation) hideTip();
     setHub(animation ? animation.fromHub : scene.hub);
     schedule();
@@ -301,7 +457,7 @@ const map = (() => {
   }
 
   function hit(point) {
-    if (!scene || animation) return;
+    if (!scene || animation || wave?.locked) return;
     const x = point.x - width / 2, y = point.y - height / 2;
     const r = Math.hypot(x, y);
     if (r < scene.hub || r > radius) return;
@@ -394,7 +550,7 @@ const map = (() => {
   });
   resize();
   new ResizeObserver(resize).observe($('plot'));
-  return { update, highlight, branch, focused: () => !!focus, byId: id => scene.arcs.get(id)?.item, empty: () => !scene.arcs.size };
+  return { update, highlight, branch, tide, clock, focused: () => !!focus, byId: id => scene.arcs.get(id)?.item, empty: () => !scene.arcs.size };
 })();
 
 function accent(entry) {
@@ -909,7 +1065,7 @@ function updateCollectButton(button, entry) {
 
 function toggle(entry) {
   if (collectedIds.has(entry.id)) {
-    saveCollection(collected.filter(item => item.id !== entry.id));
+    saveCollection(collected.filter(item => item.id !== entry.id), false, entry);
     return;
   }
   if (contains(entry)) return announce('Already included in a collected folder');
@@ -917,19 +1073,24 @@ function toggle(entry) {
   const next = entry.dir ? collected.filter(item => entry.id && !item.path.startsWith(prefix)) : collected.slice();
   if (next.length >= 500) return announce('The collector holds up to 500 items');
   next.push(entry);
-  saveCollection(next);
+  saveCollection(next, false, entry);
 }
 
 function ids() {
   return collected.map(entry => entry.id).join(',');
 }
 
-function saveCollection(next, clear = false) {
+function saveCollection(next, clear = false, entry) {
   if (restarting || deletion) return;
   if (!deleteKey) return report($('delete-hint').textContent);
   collectionRead?.abort();
   retrySave = null;
+  const previous = collected;
   applyCollection(next);
+  if (entry) {
+    const delta = next.reduce((n, e) => n + e.bytes, 0) - previous.reduce((n, e) => n + e.bytes, 0);
+    map.tide(collectedIds.has(entry.id) ? 'pick' : 'undo', [entry], Math.abs(delta));
+  }
   const change = ++revision;
   const request = api('saved', { ids: ids() }, { post: true, revision: change, clear })
     .then(entries => {
@@ -1059,8 +1220,10 @@ function cancelDelete() {
   clearTimeout(deletion.timer);
   deletion.controller.abort();
   deletion = null;
-  $('delete-phrase').value = '';
+  document.body.classList.remove('cleaning');
+  document.body.style.removeProperty('--remaining');
   $('delete-dialog').close();
+  map.tide('cancel', collected);
   if (restoreNeeded) refreshCollection(true);
 }
 
@@ -1071,10 +1234,11 @@ async function beginDelete() {
   collectionRead?.abort();
   const task = { controller: new AbortController() };
   deletion = task;
-  const phrase = $('delete-phrase');
-  phrase.value = '';
-  phrase.disabled = true;
-  $('delete-prompt').hidden = false;
+  $('collection').close();
+  document.body.classList.add('cleaning');
+  document.body.style.setProperty('--remaining', 1);
+  if (compact.matches) $('plot').scrollIntoView({ block: 'start', behavior: 'instant' });
+  $('delete-title').textContent = 'Delete permanently?';
   $('countdown').hidden = true;
   $('start-delete').hidden = false;
   $('start-delete').disabled = true;
@@ -1082,18 +1246,22 @@ async function beginDelete() {
   $('delete-summary').textContent = 'Checking the collector…';
   $('delete-paths').replaceChildren();
   $('delete-dialog').showModal();
+  map.tide('review', collected);
   await Promise.all(writes);
   if (deletion !== task) return;
   if (!collected.length) return cancelDelete();
   const total = collected.reduce((sum, entry) => sum + entry.bytes, 0);
   $('delete-summary').textContent = `${count(collected.length, 'item')} · ${size(total)} selected`;
   $('delete-paths').replaceChildren(...collected.map(entry => el('li', 'path', entry.path)));
+  $('delete-paths').parentElement.scrollTop = 0;
   try {
     const plan = await api('prepare', { ids: ids() }, { post: true, signal: task.controller.signal });
     if (deletion !== task) return;
     task.ticket = plan.ticket;
-    phrase.disabled = false;
-    phrase.focus();
+    task.duration = plan.countdown_ms;
+    $('start-delete').textContent = `Delete in ${task.duration / 1000}s`;
+    $('start-delete').disabled = false;
+    $('start-delete').focus({ preventScroll: true });
   } catch (error) {
     if (deletion !== task) return;
     cancelDelete();
@@ -1105,18 +1273,31 @@ async function countdown(task) {
   if (deletion !== task) return;
   const remaining = task.deadline - performance.now();
   if (remaining > 0) {
-    const seconds = Math.ceil(remaining / 1000);
-    $('countdown').textContent = `Deleting in ${seconds}s…`;
-    task.timer = setTimeout(() => countdown(task), remaining - (seconds - 1) * 1000);
+    const step = reducedMotion.matches ? 1000 : 100;
+    const ticks = Math.ceil(remaining / step);
+    const time = `${(ticks * step / 1000).toFixed(step === 1000 ? 0 : 1)}s`;
+    map.clock(time);
+    $('countdown').textContent = `Deleting in ${time}…`;
+    document.body.style.setProperty('--remaining', remaining / task.duration);
+    task.timer = setTimeout(() => countdown(task), remaining - (ticks - 1) * step);
     return;
   }
+  if (document.hidden) return cancelDelete();
   task.executing = true;
+  map.clock('');
+  document.body.style.setProperty('--remaining', 0);
   $('cancel-delete').disabled = true;
   $('countdown').textContent = 'Deleting…';
   stopLoading();
   try {
-    const result = await api('delete', { ticket: task.ticket, confirm: task.confirm }, { post: true });
-    restart(result.message);
+    const result = await api('delete', { ticket: task.ticket }, { post: true });
+    if (!result.success) return restart(result.message);
+    sessionStorage.setItem('diskbloom-receipt', result.message);
+    $('delete-title').textContent = result.message;
+    $('delete-title').classList.add('completed');
+    $('delete-summary').hidden = $('delete-form').hidden = true;
+    await map.tide('done', collected);
+    restart();
   } catch (error) {
     if (restarting) return;
     task.executing = false;
@@ -1127,19 +1308,28 @@ async function countdown(task) {
 }
 
 $('delete').onclick = $('delete-list').onclick = beginDelete;
-$('delete-phrase').oninput = event => {
-  $('start-delete').disabled = event.target.value !== 'DELETE';
-};
-$('delete-form').onsubmit = event => {
+$('delete-form').onsubmit = async event => {
   event.preventDefault();
-  if (!deletion?.ticket || deletion.deadline || $('delete-phrase').value !== 'DELETE') return;
-  $('delete-prompt').hidden = true;
-  $('start-delete').hidden = true;
-  $('countdown').hidden = false;
-  $('cancel-delete').focus();
-  deletion.confirm = $('delete-phrase').value;
-  deletion.deadline = performance.now() + 5000;
-  countdown(deletion);
+  const task = deletion;
+  if (!task?.ticket || $('start-delete').disabled || document.hidden) return;
+  $('start-delete').disabled = true;
+  $('cancel-delete').focus({ preventScroll: true });
+  try {
+    const confirmed = await api('confirm', { ticket: task.ticket }, { post: true, signal: task.controller.signal });
+    if (task !== deletion) return;
+    if (document.hidden) return cancelDelete();
+    task.ticket = confirmed.ticket;
+    $('delete-title').textContent = 'Permanent deletion';
+    $('start-delete').hidden = true;
+    $('countdown').hidden = false;
+    task.deadline = performance.now() + task.duration;
+    map.tide('drain', collected, task.deadline);
+    countdown(task);
+  } catch (error) {
+    if (task !== deletion) return;
+    cancelDelete();
+    report(`Cannot start deletion: ${error.message}`);
+  }
 };
 $('delete-dialog').oncancel = event => {
   event.preventDefault();
@@ -1147,7 +1337,7 @@ $('delete-dialog').oncancel = event => {
 };
 window.addEventListener('pagehide', cancelDelete);
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden && deletion?.deadline) cancelDelete();
+  if (document.hidden) cancelDelete();
 });
 
 for (const dialog of document.querySelectorAll('dialog')) {
@@ -1169,6 +1359,10 @@ window.addEventListener('keydown', event => {
     return;
   }
   if (document.querySelector('dialog[open]')) {
+    if ($('delete-dialog').open && key === 'Enter' && event.repeat) {
+      event.preventDefault();
+      return;
+    }
     if (target.matches('input, textarea, [contenteditable]')) return;
     if (target.closest('#collection')) {
       const row = target.closest('.chosen');
@@ -1225,6 +1419,11 @@ window.addEventListener('keydown', event => {
 });
 
 $('toast').hidden = true;
+const receipt = sessionStorage.getItem('diskbloom-receipt');
+if (receipt) {
+  sessionStorage.removeItem('diskbloom-receipt');
+  announce(receipt);
+}
 const message = sessionStorage.getItem('diskbloom-report');
 if (message) {
   report(message);

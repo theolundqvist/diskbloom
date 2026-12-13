@@ -42,8 +42,8 @@ Usage: diskbloom [--fresh] [DIRECTORY]
   -V, --version   Show the version
 
 Backspace collects, C reviews, X clears the list in review. D opens permanent
-deletion for the collector. Review paths, type DELETE and press Enter; Esc
-cancels the five-second countdown. JSON commands never delete files.
+deletion for the collector. Review paths and press Enter to confirm; Esc
+cancels the three-second countdown. JSON commands never delete files.
 The default directory is the current folder. Use -- before a literal directory name.
 Inspect and search wait for a complete index. Times are Unix seconds unless marked ms.";
 

@@ -72,7 +72,9 @@ The chart and ranked list stay linked. Follow a large slice, search recursively 
 
 **Backspace collects.** Selecting a folder replaces any of its selected children. Reopen the same scan folder to pick up your list, including when switching between terminal and browser. Only the paths you collect and their file identities are saved in your private state directory. In review, Backspace removes one selection and `x` clears the list. Neither touches the files.
 
-**Delete frees space.** Press `d` or choose Delete. Review the paths, including every folder whose contents will be removed. Type `DELETE` and confirm. Press Esc during the five-second countdown to cancel. After that, removal is permanent, not a move to Trash. Stop writers first: a change or permission error can stop cleanup partway through. Remaining items stay in the collector. The result shows the change in available volume space, which can include unrelated disk activity.
+**Delete frees space.** Press `d` or choose Delete. Review the paths, including every folder whose contents will be removed. Press Enter or choose **Delete in 3s** to confirm. The highlighted rings drain inward during the three-second countdown. Press Esc to cancel. After that, removal is permanent, not a move to Trash. Stop writers first: a change or permission error can stop cleanup partway through. Remaining items stay in the collector. The result shows the change in available volume space, which can include unrelated disk activity.
++
++Set `DISKBLOOM_REDUCE_MOTION=1` to skip terminal animations. The browser follows the system’s reduced motion preference. Neither changes the cancellation window.
 
 ### Exploring over SSH
 
