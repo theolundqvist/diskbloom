@@ -46,6 +46,8 @@ Each command prints one JSON object. Inspect and search wait for a finished pass
 
 Use the mouse or press `Tab` to move from the list onto the rings. Up and down travel around a ring; left and right move between levels. `Enter` opens the highlighted folder or shows a file’s details.
 
+`Esc` goes up, even past the folder you launched from. Opening a parent for the first time may start a scan. Each scan folder keeps its own collector. The web server and JSON commands stay inside the folder you chose.
+
 | Action | Terminal | Browser |
 | --- | --- | --- |
 | Move | `↑` `↓` or `k` `j` | `↑` `↓` or `k` `j` |
@@ -80,7 +82,9 @@ Collecting a folder replaces its collected children. The signed change shows how
 
 If review finds an item owned by another user, a special file such as a socket, or a mount boundary, it stops before deleting anything and shows the path. Remove the containing folder from the collector and select only the items you want to delete.
 
-**After zero, deletion is permanent and runs in the background.** You can keep browsing or quit. Reopen the same folder to see the result. Stop writers first: changes can block deletion or interrupt cleanup. Remaining items stay in the collector. Free space updates independently of the map and may reflect unrelated disk activity.
+**At zero, the map closes the gap and permanent deletion continues in the background.** You can keep browsing or quit. The map shows the expected result, not a promise of freed space. The free-space counter uses the disk’s actual reading, which can include unrelated changes.
+
+If cleanup stops, Diskbloom shows what happened without interrupting navigation. Reopen the same folder to see any unread result. Files created during cleanup aren’t part of the approval. Review what remains in the collector before trying again.
 
 Set `DISKBLOOM_REDUCE_MOTION=1` to skip terminal animations. The browser follows the system’s reduced motion preference. Neither changes the cancellation window.
 

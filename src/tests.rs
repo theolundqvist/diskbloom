@@ -50,6 +50,46 @@ fn a_ring_is_a_direct_link_even_beyond_the_initial_depth() {
 }
 
 #[test]
+fn committed_branches_leave_search_and_their_parents_shrink_before_the_files_are_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let target = root.join("large/nested");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("record-old"), [1; 65536]).unwrap();
+    fs::write(root.join("large/record-kept"), "keep").unwrap();
+    fs::create_dir(root.join("other")).unwrap();
+    fs::write(root.join("other/record-other"), [2; 32768]).unwrap();
+    let source = scan(root);
+    let home = source.view(&Query::default()).unwrap();
+    let large = &home.chart[0];
+    let nested = &large.children[0];
+    let selected = &nested.children[0];
+    let projected = source.without([b"large/nested".as_slice()].into_iter());
+    let visible = projected.view(&Query::default()).unwrap();
+    assert_eq!(visible.items[0].name, "other");
+    assert_eq!(visible.chart[0].name, "other");
+    assert_eq!(visible.items[1].bytes, large.bytes - nested.bytes);
+    assert_eq!(visible.items[1].files, 1);
+    let mut q = Query {
+        id: selected.id,
+        search: "record".into(),
+        ..Query::default()
+    };
+    let ancestor = projected.scoped_view(0, &mut q).unwrap();
+    assert_eq!(ancestor.current.id, large.id);
+    assert_eq!(ancestor.items[0].name, "record-kept");
+    q.id = 0;
+    q.limit = 1;
+    q.offset = 1;
+    q.sort = "name".into();
+    let page = projected.view(&q).unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.items[0].name, "record-other");
+    assert_eq!(source.view(&q).unwrap().total, 3);
+    assert_eq!(fs::read(target.join("record-old")).unwrap(), [1; 65536]);
+}
+
+#[test]
 fn sparse_files_hard_links_and_symlinks_do_not_inflate_disk_usage() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("scan");

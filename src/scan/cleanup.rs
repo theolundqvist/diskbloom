@@ -21,8 +21,10 @@ pub(crate) fn nonce() -> io::Result<String> {
 }
 
 pub(crate) struct Outcome {
+    pub retired: usize,
     pub success: bool,
     pub message: String,
+    pub detail: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -32,7 +34,7 @@ pub(crate) struct Review {
 }
 
 pub(crate) struct Plan {
-    ids: Vec<u32>,
+    pub ids: Vec<u32>,
     targets: Vec<Target>,
     mount: Mount,
     pub review: Review,
@@ -105,6 +107,7 @@ fn protected(path: &Path) -> bool {
 struct Walk {
     mount: Mount,
     directory: PathBuf,
+    removed: usize,
 }
 
 impl Walk {
@@ -115,6 +118,7 @@ impl Walk {
             Self {
                 mount,
                 directory: directory.to_owned(),
+                removed: 0,
             },
             fd,
         ))
@@ -247,8 +251,11 @@ impl Member {
         if remove {
             let flags = if dir { libc::AT_REMOVEDIR } else { 0 };
             if unsafe { libc::unlinkat(parent.as_raw_fd(), self.name.as_ptr(), flags) } != 0 {
-                return Err(io::Error::last_os_error());
+                let error = io::Error::last_os_error();
+                walk.directory.push(OsStr::from_bytes(self.name.to_bytes()));
+                return Err(error);
             }
+            walk.removed += 1;
         }
         Ok(())
     }
@@ -288,14 +295,30 @@ impl Target {
         })
     }
 
-    fn visit(&self, mount: Mount, remove: bool) -> io::Result<()> {
-        let path = Path::new(&self.entry.path);
-        let (mut walk, parent) = Walk::open(path, mount)?;
+    fn open(&self, mount: Mount) -> io::Result<(Walk, OwnedFd)> {
+        let (walk, parent) = Walk::open(Path::new(&self.entry.path), mount)?;
         let meta = os::metadata(&parent)?;
         if meta.inode != self.parent || meta.mount != mount {
             return Err(changed());
         }
-        self.tree.visit(&parent, &mut walk, remove)
+        Ok((walk, parent))
+    }
+}
+
+pub(crate) fn reason(error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::DirectoryNotEmpty => {
+            "New items appeared during cleanup. They were left untouched.".into()
+        }
+        io::ErrorKind::PermissionDenied => {
+            "Permission denied. Check access before reviewing again.".into()
+        }
+        io::ErrorKind::ReadOnlyFilesystem => "This disk is read-only.".into(),
+        io::ErrorKind::NotFound => "An item moved or was already removed.".into(),
+        io::ErrorKind::ResourceBusy => {
+            "An item is in use. Close the app using it before reviewing again.".into()
+        }
+        _ => error.to_string(),
     }
 }
 
@@ -340,29 +363,70 @@ impl Plan {
             return Err(changed());
         }
         for target in &self.targets {
-            target.visit(self.mount, false)?;
+            let (mut walk, parent) = target.open(self.mount)?;
+            target.tree.visit(&parent, &mut walk, false)?;
         }
         let root = os::open_root(scan.root())?;
         let before = os::space(&root)?.1;
         let mut removed = 0;
-        let mut failed = None;
+        let mut repopulated = false;
+        let mut detail = String::new();
+        let mut message = String::new();
         for target in &self.targets {
-            if let Err(err) = target.visit(self.mount, true) {
-                failed = Some(format!("Stopped at {}: {err}", target.entry.path));
+            let mut inside = 0;
+            let mut path = None;
+            let result = target.open(self.mount).and_then(|(mut walk, parent)| {
+                let result = target.tree.visit(&parent, &mut walk, true);
+                inside = walk.removed;
+                if result.is_err() && walk.directory.starts_with(&target.entry.path) {
+                    path = Some(super::display(walk.directory.as_os_str().as_bytes()));
+                }
+                result
+            });
+            if let Err(error) = result {
+                let location = path.as_deref().unwrap_or(&target.entry.path);
+                let name = Path::new(location)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                message = if error.kind() == io::ErrorKind::DirectoryNotEmpty {
+                    repopulated = path.as_deref() == Some(&target.entry.path);
+                    format!("New items kept in {name}")
+                } else if inside != 0 {
+                    format!("Partial cleanup · check {name}")
+                } else if removed > 0 {
+                    format!("Deleted {removed} of {} · check {name}", self.targets.len())
+                } else {
+                    format!("Couldn’t remove {name}")
+                };
+                detail = format!("{location}\n{}", reason(&error));
+                if inside > 0 {
+                    let noun = if inside == 1 { "entry" } else { "entries" };
+                    detail.push_str(&format!(
+                        "\nRemoved {inside} reviewed {noun} inside {}.",
+                        target.entry.name
+                    ));
+                }
+                if self.targets.len() > 1 {
+                    detail.push_str(&format!(
+                        "\n{removed} of {} selections removed. Cleanup stopped here.",
+                        self.targets.len()
+                    ));
+                }
                 break;
             }
             removed += 1;
         }
-        let mut success = failed.is_none();
-        let mut message = format!("Deleted {removed} of {}", self.targets.len());
-        if let Some(reason) = failed {
-            message.push_str(&format!(" · {reason}"));
-        } else if let Ok((_, after)) = os::space(&root) {
-            let sign = if after >= before { '+' } else { '-' };
-            message.push_str(&format!(
-                " · Free space {sign}{}",
-                crate::tui::bytes(after.abs_diff(before))
-            ));
+        let mut success = removed == self.targets.len();
+        if success {
+            message = format!("Deleted {removed} of {}", self.targets.len());
+            if let Ok((_, after)) = os::space(&root) {
+                let sign = if after >= before { '+' } else { '-' };
+                message.push_str(&format!(
+                    " · Free space {sign}{}",
+                    crate::tui::bytes(after.abs_diff(before))
+                ));
+            }
         }
         let remaining = self
             .targets
@@ -372,8 +436,16 @@ impl Plan {
             .collect();
         if let Err(e) = scan.save_remaining(remaining) {
             success = false;
-            message.push_str(&format!(" · Could not save list: {e}"));
+            message.push_str(" · List not saved");
+            detail.push_str(&format!("\nCould not save the remaining selection: {e}"));
         }
-        Ok(Outcome { success, message })
+        // A repopulated folder survives, but none of its old chart or rows do.
+        let retired = removed + usize::from(repopulated);
+        Ok(Outcome {
+            retired,
+            success,
+            message,
+            detail,
+        })
     }
 }

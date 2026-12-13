@@ -296,7 +296,7 @@ fn irreversible_cleanup_rechecks_the_whole_selection_and_never_follows_a_link() 
     let rejected = modified.receipt();
     assert_eq!(rejected["success"], false);
     assert!(
-        rejected["message"]
+        rejected["detail"]
             .as_str()
             .unwrap()
             .contains("changed during review")
@@ -326,16 +326,41 @@ fn cleanup_outlives_the_server_and_browsing_stays_available_until_the_receipt() 
     let tmp = tempdir().unwrap();
     let root = tmp.path().join("work");
     fs::create_dir_all(root.join("projects")).unwrap();
-    fs::write(root.join("archive"), [5; 8192]).unwrap();
+    fs::create_dir_all(root.join("archive/nested")).unwrap();
+    fs::write(root.join("archive/nested/old"), [5; 8192]).unwrap();
     fs::write(root.join("projects/keep"), "still here").unwrap();
     let browser = Browser::open(&root);
     let id = browser.save("archive");
+    let before = browser.completed_view();
+    let old = browser.request("GET", "saved", 200)[0].clone();
+    let nested = browser.request("GET", &format!("view?id={id}"), 200)["items"][0]["id"].clone();
     let delete = browser.confirm_path(&browser.prepare(id));
     thread::sleep(Duration::from_secs(3));
     let state_dir = fs::File::open(tmp.path().join("state/diskbloom")).unwrap();
     state_dir.lock().unwrap();
     assert_eq!(browser.request("POST", &delete, 202)["state"], "running");
     assert_eq!(browser.request("GET", "cleanup", 200)["state"], "running");
+    let during = browser.request("GET", "view?limit=1", 200);
+    assert_eq!(during["items"][0]["name"], "projects");
+    assert_eq!(during["total"], 1);
+    assert_eq!(during["chart"][0]["name"], "projects");
+    assert_eq!(during["chart"].as_array().unwrap().len(), 1);
+    assert_eq!(during["current"]["files"], 1);
+    assert_eq!(during["current"]["dirs"], 1);
+    assert_eq!(
+        during["current"]["bytes"].as_u64().unwrap(),
+        before["current"]["bytes"].as_u64().unwrap() - old["bytes"].as_u64().unwrap()
+    );
+    assert_eq!(browser.request("GET", "view?search=old", 200)["total"], 0);
+    assert_eq!(
+        browser.request("GET", &format!("view?id={nested}"), 200)["current"]["id"],
+        0
+    );
+    assert_eq!(
+        browser.request("GET", &format!("collect?ids={id},{nested}"), 200),
+        serde_json::json!([])
+    );
+    assert_eq!(browser.request("GET", "saved", 200), serde_json::json!([]));
     let found = browser.request("GET", "view?search=keep", 200);
     assert_eq!(found["items"][0]["name"], "keep");
     browser.request("POST", &delete, 423);

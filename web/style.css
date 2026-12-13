@@ -211,8 +211,12 @@ h1 { font-size: 1rem; }
 #empty .icon { width: 30px; height: 30px; color: var(--muted); }
 #empty button { color: var(--mint); }
 #pages { height: 41px; font-size: 13px; display: flex; align-items: center; justify-content: center; gap: 14px; color: var(--sub); }
-#shelf { container-type: inline-size; display: flex; align-items: center; flex-shrink: 0; gap: 1em; border-top: 1px solid var(--line); margin-top: .6em; padding-top: .55em; min-height: 42px; }
-#cleanup { display: flex; align-items: center; gap: 10px; min-height: 35px; color: var(--sub); }
+#shelf { container-type: inline-size; position: relative; display: flex; flex-wrap: wrap; align-items: center; flex-shrink: 0; gap: 0 1em; border-top: 1px solid var(--line); margin-top: .6em; padding-top: .55em; min-height: 42px; }
+#cleanup { display: flex; flex: 0 0 100%; min-width: 0; align-items: center; gap: 10px; min-height: 35px; color: var(--sub); }
+#cleanup-status.warning { color: var(--gold); }
+#cleanup-details, #cleanup-retry { color: var(--mint); min-height: 35px; }
+#cleanup-details { margin-left: auto; }
+#cleanup-info { position: absolute; inset: auto 0 100%; z-index: 1; background: var(--surface); border: 1px solid var(--line); max-height: min(45dvh, 24em); overflow: auto; overscroll-behavior: contain; }
 #range-status { flex: 1; min-height: 35px; color: var(--mint); white-space: normal; }
 #range-status:not([hidden]) ~ button, #collection:has(.ranged) :is(.note, .dialog-actions) { display: none; }
 #review { position: relative; flex: 1; min-width: 0; min-height: 35px; justify-content: start; gap: 1.25ch; color: var(--sub); }
@@ -260,6 +264,7 @@ footer { border-top: 1px solid var(--line); min-height: clamp(46px, 6.35vh, 64px
 #connection, #toast { position: fixed; inset: auto 0 76px; margin: 0 auto; max-width: calc(100vw - 30px); width: fit-content; padding: 11px 16px; z-index: 3; background: #202735; border: 1px solid #384359; border-radius: 11px; color: var(--fg); box-shadow: 0 6px 26px #0005; font-size: 14px; }
 #connection { display: flex; align-items: center; gap: 12px; }
 #connection .icon { color: var(--gold); }
+#problem { max-height: 45dvh; overflow: auto; overflow-wrap: anywhere; }
 #retry { color: var(--mint); }
 #toast { pointer-events: none; }
 
@@ -377,12 +382,14 @@ dd { text-align: right; overflow-wrap: anywhere; }
   .cleaning .inspector { display: none; }
   #collect { padding-right: 0; }
   #items { overflow: visible; margin: 0 -8px; }
-  .row { scroll-margin-bottom: 71px; }
+  body:has(#cleanup:not([hidden]) ~ #review:not([hidden])) { --receipt: 35px; }
+  .row { scroll-margin-bottom: calc(71px + var(--receipt, 0px)); }
   .entry { padding-left: 8px; grid-template-columns: .74em minmax(0, 1fr) min(15vw, 112px) 8ch 6ch; column-gap: .75ch; }
   .row .collect { width: 31px; height: 38px; }
-  #shelf { position: fixed; inset: auto 0 0; z-index: 2; min-height: 53px; padding: 5px var(--edge) max(6px, env(safe-area-inset-bottom)); margin: 0; background: var(--bg); gap: 1ch; }
+  #shelf { position: fixed; inset: auto 0 0; z-index: 2; min-height: 53px; padding: 5px var(--edge) max(6px, env(safe-area-inset-bottom)); margin: 0; background: var(--bg); column-gap: 1ch; }
+  #cleanup-info { margin-inline: var(--edge); }
   #review, #delete { min-height: 41px; }
-  footer { gap: 12px; min-height: 51px; margin-bottom: calc(53px + env(safe-area-inset-bottom)); }
+  footer { gap: 12px; min-height: 51px; margin-bottom: calc(53px + var(--receipt, 0px) + env(safe-area-inset-bottom)); }
   #status { font-size: .86rem; }
   .shortcuts span:not(:last-child) { display: none; }
   #delete-dialog {

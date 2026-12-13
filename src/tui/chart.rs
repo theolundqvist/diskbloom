@@ -115,7 +115,7 @@ impl Chart {
         }
     }
 
-    pub(super) fn prepare_reflow(&mut self, v: &View) -> bool {
+    pub(super) fn prepare_reflow(&mut self, v: &View) -> Option<Self> {
         let mut spans = Vec::new();
         for seg in self.rings.iter().flatten() {
             if seg.selected && seg.parent.is_none_or(|p| !self.get(p).selected) {
@@ -123,9 +123,8 @@ impl Chart {
             }
         }
         if spans.is_empty() {
-            return false;
+            return None;
         }
-        self.removed = spans.iter().map(|(a, b)| b - a).sum();
         let removed_before = |x: f32| spans.iter().map(|(a, b)| (x - a).clamp(0.0, b - a)).sum();
         for seg in self.rings.iter_mut().flatten() {
             seg.removed = (removed_before(seg.start), removed_before(seg.end));
@@ -138,7 +137,20 @@ impl Chart {
                     .map(|s| (v.chart[s.source].path.clone(), s.color)),
             );
         }
-        true
+        Some(Self {
+            rings: std::mem::take(&mut self.rings),
+            revision: self.revision,
+            removed: spans.iter().map(|(a, b)| b - a).sum(),
+            ..Self::default()
+        })
+    }
+
+    pub(super) fn live_slot(&self, slot: Slot, live: &Self) -> Option<Slot> {
+        let segment = self.get(slot);
+        if segment.selected {
+            return None;
+        }
+        live.find(segment.id)
     }
 
     pub(super) fn animate(&mut self, m: &Motion) {
@@ -526,7 +538,7 @@ impl Drawing<'_> {
 
 #[derive(Default)]
 pub(super) struct Renderer {
-    last: Option<(usize, Geometry, Option<Slot>)>,
+    last: Option<(usize, Geometry, Option<Slot>, bool)>,
     blocks: Vec<(char, Color, Color)>,
     placed: bool,
 }
@@ -549,7 +561,12 @@ impl Renderer {
         geometry: Geometry,
         active: Option<Slot>,
     ) -> io::Result<()> {
-        let key = (chart.revision, geometry, active);
+        let key = (
+            chart.revision,
+            geometry,
+            active,
+            chart.wave.phase == Phase::Done,
+        );
         let pixels = geometry.pixel_scale > 0.0;
         if self.last != Some(key) {
             self.clear(out)?;

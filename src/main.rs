@@ -41,11 +41,12 @@ Usage: diskbloom [--fresh] [DIRECTORY]
   -h, --help      Show this help
   -V, --version   Show the version
 
+Esc goes up, even above the terminal launch folder. Web and JSON stay scoped.
 Select a range with v then move, or Shift+Up/Down. Esc cancels selection.
 Backspace collects, C reviews, X clears the list in review. D opens permanent
 deletion for the collector. Review paths and press Enter to confirm; Esc
-cancels the three-second countdown. After zero, cleanup finishes in the
-background even if you quit. JSON commands never delete files.
+cancels the three-second countdown. At zero the map closes the gap. Cleanup
+finishes in the background even if you quit. JSON commands never delete files.
 The default directory is the current folder. Use -- before a literal directory name.
 Inspect and search wait for a complete index. Times are Unix seconds unless marked ms.";
 
@@ -91,7 +92,7 @@ fn agent(root: &Path, mode: Mode, q: Query, fresh: bool) -> io::Result<()> {
         }
     }
     let view = session
-        .view(&q)?
+        .indexed_view(&q)?
         .ok_or_else(|| io::Error::other("missing root"))?;
     let mut data = serde_json::json!({
         "state": state, "complete": !view.scanning, "started_at": view.started_at,

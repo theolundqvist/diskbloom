@@ -21,7 +21,7 @@ use crossterm::{
 
 use crate::cleanup::COUNTDOWN;
 use crate::model::{Entry, Query, View};
-use crate::session::cleanup::{Plan, Preparation, Status};
+use crate::session::cleanup::{Plan, Preparation, Receipt, Status};
 use crate::session::{Session, State, stale};
 use chart::{Chart, Slot};
 pub(crate) use layout::bytes;
@@ -73,10 +73,53 @@ impl Cursor {
     }
 }
 
+struct Outcome {
+    receipt: Receipt,
+    pending: bool,
+    until: Option<Instant>,
+}
+
+struct Scope {
+    scan: Session,
+    outcome: Option<Outcome>,
+}
+
+struct Arrival {
+    name: Vec<u8>,
+    id: Option<u32>,
+}
+
 #[derive(Default)]
 struct Place {
     query: Query,
     cursor: Cursor,
+    scope: Option<Box<Scope>>,
+}
+
+impl Place {
+    fn read(&mut self, scan: &mut Session) -> io::Result<View> {
+        let missing = || io::Error::other("Unknown directory");
+        let view = scan.view(&self.query)?.ok_or_else(missing)?;
+        if self.query.id != view.current.id {
+            self.query.id = view.current.id;
+            self.cursor = Cursor::default();
+            if self.query.offset != 0 {
+                self.query.offset = 0;
+                return scan.view(&self.query)?.ok_or_else(missing);
+            }
+        }
+        Ok(view)
+    }
+
+    fn open(&mut self, scan: &mut Session) -> io::Result<(View, State)> {
+        let view = self.read(scan)?;
+        let state = if stale(&view) {
+            scan.refresh()?
+        } else {
+            scan.status()?
+        };
+        Ok((view, state))
+    }
 }
 
 struct App<'a> {
@@ -87,6 +130,8 @@ struct App<'a> {
     back: Vec<Place>,
     future: Vec<Place>,
     chart: Chart,
+    release: Option<Chart>,
+    arrival: Option<Arrival>,
     arc: Option<Slot>,
     hover: Option<Hit>,
     mode: Mode,
@@ -94,7 +139,7 @@ struct App<'a> {
     marks: Vec<Entry>,
     marks_loaded: bool,
     deleting: bool,
-    pending_ack: Option<String>,
+    outcome: Option<Outcome>,
     review: bool,
     review_cursor: Cursor,
     anchor: Option<usize>,
@@ -111,15 +156,8 @@ struct App<'a> {
 
 impl<'a> App<'a> {
     fn new(scan: &'a mut Session) -> io::Result<Self> {
-        let here = Place::default();
-        let view = scan
-            .view(&here.query)?
-            .ok_or_else(|| io::Error::other("Missing scan root"))?;
-        let state = if stale(&view) {
-            scan.refresh()?
-        } else {
-            scan.status()?
-        };
+        let mut here = Place::default();
+        let (view, state) = here.open(scan)?;
         let mut chart = Chart::default();
         chart.update(&view, here.query.depth);
         let mut app = Self {
@@ -130,6 +168,8 @@ impl<'a> App<'a> {
             back: Vec::new(),
             future: Vec::new(),
             chart,
+            release: None,
+            arrival: None,
             arc: None,
             hover: None,
             mode: Mode::Split,
@@ -137,7 +177,7 @@ impl<'a> App<'a> {
             marks: Vec::new(),
             marks_loaded: false,
             deleting: false,
-            pending_ack: None,
+            outcome: None,
             review: false,
             review_cursor: Cursor::default(),
             anchor: None,
@@ -151,7 +191,7 @@ impl<'a> App<'a> {
             motion: Motion::new(),
             quit: false,
         };
-        app.poll_cleanup()?;
+        app.poll_cleanup();
         Ok(app)
     }
 
@@ -201,6 +241,7 @@ impl<'a> App<'a> {
 
     fn start_selection(&mut self) -> bool {
         if self.deleting {
+            self.notify("Cleanup in progress · keep browsing");
             return false;
         }
         if self.anchor.is_some() {
@@ -249,18 +290,35 @@ impl<'a> App<'a> {
         self.arc.or_else(|| self.chart.find(self.selected()?.id))
     }
 
+    fn plot_chart(&self) -> &Chart {
+        self.release.as_ref().unwrap_or(&self.chart)
+    }
+
     fn load(&mut self, track: Option<u32>) -> io::Result<()> {
+        self.reload(track, false)
+    }
+
+    fn reload(&mut self, track: Option<u32>, changed: bool) -> io::Result<()> {
+        fn same_arcs(a: &[Entry], b: &[Entry]) -> bool {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(a, b)| {
+                    a.id == b.id && a.bytes == b.bytes && same_arcs(&a.children, &b.children)
+                })
+        }
+
         let arc = self.arc.map(|s| self.chart.get(s).id);
-        let q = &self.here.query;
         let scanning = self.view.scanning;
         let scanned = self.view.scanned;
-        let rebuild = scanning || self.view.current.id != q.id || self.chart.depth() != q.depth;
-        self.view = self
-            .scan
-            .view(q)?
-            .ok_or_else(|| io::Error::other("unknown directory"))?;
+        let view = self.here.read(self.scan)?;
+        let rebuild = changed
+            || scanning
+            || self.view.current.id != view.current.id
+            || self.chart.depth() != self.here.query.depth
+            || self.view.current.bytes != view.current.bytes
+            || !same_arcs(&self.view.chart, &view.chart);
+        self.view = view;
         if rebuild {
-            self.chart.update(&self.view, q.depth);
+            self.chart.update(&self.view, self.here.query.depth);
             if matches!(self.motion.phase, Phase::Pick | Phase::Undo) {
                 self.chart.highlight(&self.pulse_ids);
             }
@@ -270,6 +328,13 @@ impl<'a> App<'a> {
             self.notify("Scan changed · select again");
         }
         self.track(track);
+        self.focus_child()?;
+        if (changed || scanning)
+            && let Some(Popup::Info(entry)) = &mut self.popup
+            && let Some(live) = self.scan.collect(vec![entry.id])?.pop()
+        {
+            *entry = live;
+        }
         if scanning && !self.view.scanning {
             self.restore_marks();
             self.state = self.scan.status()?;
@@ -282,6 +347,68 @@ impl<'a> App<'a> {
         if let Some(index) = id.and_then(|id| self.view.items.iter().position(|e| e.id == id)) {
             self.here.cursor.index = self.here.query.offset + index;
         }
+    }
+
+    fn focus_child(&mut self) -> io::Result<()> {
+        let Some(arrival) = &mut self.arrival else {
+            return Ok(());
+        };
+        if arrival.id.is_none() {
+            arrival.id = self
+                .scan
+                .resolve(vec![arrival.name.clone()])?
+                .pop()
+                .flatten();
+        }
+        let id = arrival.id;
+        if !self.view.scanning {
+            self.arrival = None;
+        }
+        let Some(id) = id else {
+            return Ok(());
+        };
+        if let Some(i) = self.view.items.iter().position(|row| row.id == id) {
+            self.here.cursor.index = self.here.query.offset + i;
+            return Ok(());
+        }
+        if self.view.items.len() == self.view.total {
+            return Ok(());
+        }
+        let Some(target) = self.scan.collect(vec![id])?.pop() else {
+            return Ok(());
+        };
+        let mut query = Query {
+            depth: 0,
+            limit: 32,
+            ..self.here.query.clone()
+        };
+        let (mut low, mut high) = (0, self.view.total);
+        while low < high {
+            query.offset = low + (high - low).saturating_sub(query.limit) / 2;
+            let Some(page) = self.scan.view(&query)? else {
+                break;
+            };
+            if let Some(i) = page.items.iter().position(|row| row.id == id) {
+                self.here.cursor.index = query.offset + i;
+                break;
+            }
+            let Some(first) = page.items.first() else {
+                break;
+            };
+            let order = match query.sort.trim_start_matches('-') {
+                "name" => std::cmp::Ordering::Equal,
+                "modified" => first.modified.cmp(&target.modified),
+                "files" => first.files.cmp(&target.files),
+                _ => first.bytes.cmp(&target.bytes),
+            }
+            .then_with(|| target.name.cmp(&first.name));
+            if order.is_lt() ^ query.sort.starts_with('-') {
+                high = query.offset;
+            } else {
+                low = query.offset + page.items.len();
+            }
+        }
+        Ok(())
     }
 
     fn update(&mut self, requested: bool) -> io::Result<bool> {
@@ -314,22 +441,22 @@ impl<'a> App<'a> {
         let focus = self.selected().and_then(relative);
         let focused = focus.is_some();
         paths.extend(focus);
+        self.finish_reflow();
         self.state = self.scan.latest()?;
         let mut ids = self.scan.resolve(paths)?;
         let focus = if focused { ids.pop().flatten() } else { None };
         let mut ancestors = ids.into_iter().rev().flatten();
         self.view = loop {
             self.here.query.id = ancestors.next().unwrap_or(0);
-            let view = self
-                .scan
-                .view(&self.here.query)?
-                .ok_or_else(|| io::Error::other("unknown directory"))?;
+            let view = self.here.read(self.scan)?;
             if view.current.dir {
                 break view;
             }
         };
-        self.back.clear();
-        self.future.clear();
+        for history in [&mut self.back, &mut self.future] {
+            let boundary = history.iter().rposition(|p| p.scope.is_some());
+            history.truncate(boundary.map_or(0, |i| i + 1));
+        }
         self.hover = None;
         self.anchor = None;
         if matches!(self.motion.phase, Phase::Pick | Phase::Undo) {
@@ -366,11 +493,6 @@ impl<'a> App<'a> {
         if self.view.scanning && !self.marks.is_empty() {
             self.marks = self.scan.collect(self.mark_ids())?;
         }
-        if let Some(Popup::Info(entry)) = &mut self.popup
-            && let Some(live) = self.scan.collect(vec![entry.id])?.pop()
-        {
-            *entry = live;
-        }
         Ok(())
     }
 
@@ -404,6 +526,8 @@ impl<'a> App<'a> {
     }
 
     fn close_layers(&mut self) {
+        self.finish_reflow();
+        self.arrival = None;
         self.anchor = None;
         self.review = false;
         self.popup = None;
@@ -428,26 +552,109 @@ impl<'a> App<'a> {
         self.load(Some(track))
     }
 
-    fn history(&mut self, forward: bool) -> io::Result<()> {
-        let (from, to) = if forward {
-            (&mut self.future, &mut self.back)
-        } else {
-            (&mut self.back, &mut self.future)
+    fn switch_scope(&mut self, place: &mut Place) -> io::Result<()> {
+        let mut scope = place.scope.take().unwrap();
+        let (view, state) = match place.open(&mut scope.scan) {
+            Ok(opened) => opened,
+            Err(error) => {
+                place.scope = Some(scope);
+                return Err(error);
+            }
         };
-        if let Some(place) = from.pop() {
-            to.push(std::mem::replace(&mut self.here, place));
-            self.close_layers();
-            self.load(None)?;
+        let had_collector = self.deleting || !self.marks.is_empty();
+        self.close_layers();
+        std::mem::swap(&mut self.here, place);
+        std::mem::swap(self.scan, &mut scope.scan);
+        std::mem::swap(&mut self.outcome, &mut scope.outcome);
+        place.scope = Some(scope);
+        self.view = view;
+        self.state = state;
+        self.motion.phase = Phase::Still;
+        self.chart.update(&self.view, self.here.query.depth);
+        self.pulse_ids.clear();
+        self.marks.clear();
+        self.marks_loaded = false;
+        self.deleting = false;
+        self.review_cursor = Cursor::default();
+        self.notice = None;
+        self.poll_cleanup();
+        if self.notice.is_none()
+            && self.visible_outcome().is_none()
+            && (had_collector || self.deleting || !self.marks.is_empty())
+        {
+            let root = self.view.ancestors.first().unwrap_or(&self.view.current);
+            self.notify(format!("Collector for {}", root.path));
         }
         Ok(())
     }
 
+    fn history_stack(&mut self, forward: bool) -> &mut Vec<Place> {
+        if forward {
+            &mut self.future
+        } else {
+            &mut self.back
+        }
+    }
+
+    fn history(&mut self, forward: bool) -> io::Result<()> {
+        let Some(mut place) = self.history_stack(forward).pop() else {
+            return Ok(());
+        };
+        if place.scope.is_some() {
+            if let Err(error) = self.switch_scope(&mut place) {
+                self.history_stack(forward).push(place);
+                self.notify(format!("Cannot open folder: {error}"));
+                return Ok(());
+            }
+        } else {
+            self.close_layers();
+            std::mem::swap(&mut self.here, &mut place);
+            self.load(None)?;
+        }
+        self.history_stack(!forward).push(place);
+        Ok(())
+    }
+
+    fn can_ascend(&self) -> bool {
+        !self.view.ancestors.is_empty() || self.scan.root().parent().is_some()
+    }
+
     fn parent(&mut self) -> io::Result<()> {
         if let Some(parent) = self.view.ancestors.last() {
-            if self.back.last().is_some_and(|p| p.query.id == parent.id) {
+            if self
+                .back
+                .last()
+                .is_some_and(|p| p.scope.is_none() && p.query.id == parent.id)
+            {
                 self.history(false)?;
             } else {
                 self.visit(parent.id)?;
+            }
+        } else if let Some(parent) = self.scan.root().parent() {
+            let opened = Session::open(parent, true, false)
+                .and_then(|scan| scan.ok_or_else(|| io::Error::other("No parent index")));
+            let result = opened.and_then(|scan| {
+                let mut next = Place::default();
+                next.query.depth = self.here.query.depth;
+                next.query.sort.clone_from(&self.here.query.sort);
+                next.scope = Some(Box::new(Scope {
+                    scan,
+                    outcome: None,
+                }));
+                let child = self.scan.root().file_name().map(|name| Arrival {
+                    name: name.as_encoded_bytes().to_vec(),
+                    id: None,
+                });
+                self.switch_scope(&mut next)?;
+                self.arrival = child;
+                self.back.push(next);
+                self.future.clear();
+                Ok(())
+            });
+            if let Err(error) = result {
+                self.notify(format!("Cannot open parent: {error}"));
+            } else if let Err(error) = self.focus_child() {
+                self.notify(format!("Cannot focus folder: {error}"));
             }
         }
         Ok(())
@@ -561,6 +768,7 @@ impl<'a> App<'a> {
 
     fn collect(&mut self, toggle: bool) -> io::Result<()> {
         if self.deleting {
+            self.notify("Cleanup in progress · keep browsing");
             return Ok(());
         }
         let range = self.selection();
@@ -655,6 +863,7 @@ impl<'a> App<'a> {
 
     fn begin_delete(&mut self) {
         if self.deleting {
+            self.notify("Cleanup in progress · keep browsing");
             return;
         }
         if !self.marks_loaded {
@@ -722,55 +931,78 @@ impl<'a> App<'a> {
         self.scroll = 0;
         self.motion.phase = Phase::Still;
         match plan.start() {
-            Ok(()) => self.deleting = true,
+            Ok(()) => {
+                self.deleting = true;
+                self.outcome = None;
+                self.marks.clear();
+                self.review_cursor = Cursor::default();
+                let arc = self.arc.take().map(|slot| self.chart.get(slot).id);
+                self.hover = None;
+                self.motion.play(Phase::Done, self.motion.amount);
+                if self.motion.active() {
+                    self.release = self.chart.prepare_reflow(&self.view);
+                }
+                let track = self.row(self.here.cursor.index).map(|e| e.id);
+                if let Err(error) = self.reload(track, true) {
+                    self.chart.update(&self.view, self.here.query.depth);
+                    self.notify(format!("Cannot update view: {error}"));
+                }
+                self.arc = arc.and_then(|id| self.chart.find(id));
+            }
             Err(error) => self.report(format!("Cannot delete: {error}")),
         }
         true
     }
 
-    fn poll_cleanup(&mut self) -> io::Result<bool> {
-        match self.scan.cleanup_status() {
-            Ok(Status::Running) if self.deleting => return Ok(false),
-            Ok(Status::Running) => self.deleting = true,
-            Ok(Status::Idle) if !self.deleting => {}
-            Err(error) => {
-                self.deleting = false;
-                self.report(format!("Cannot check cleanup: {error}"));
+    fn poll_cleanup(&mut self) -> bool {
+        let was_running = self.deleting;
+        let status = self.scan.cleanup_status();
+        self.deleting = matches!(status, Ok(Status::Running));
+        let reload = was_running || matches!(status, Ok(Status::Running | Status::Finished(_)));
+        match status {
+            Ok(Status::Running) if was_running => return false,
+            Ok(Status::Running) => {
+                self.outcome = None;
+                self.marks.clear();
+                self.marks_loaded = true;
             }
-            Ok(status) => {
-                self.deleting = false;
-                match self.scan.space() {
-                    Ok((capacity, available)) => {
-                        self.view.capacity = capacity;
-                        self.view.available = available;
-                    }
-                    Err(error) => self.notify(format!("Cannot read free space: {error}")),
-                }
-                self.state = self.scan.status()?;
-                if let Status::Finished(receipt) = status {
-                    self.pending_ack = Some(receipt.id);
-                    if receipt.success {
-                        self.motion.receipt = receipt.message;
-                        let phase = if self.chart.prepare_reflow(&self.view) {
-                            Phase::Done
-                        } else {
-                            Phase::Receipt
-                        };
-                        self.motion.play(phase, self.motion.amount);
-                    } else {
-                        self.report(receipt.message);
-                    }
-                }
+            Ok(Status::Finished(receipt)) => {
+                self.outcome = Some(Outcome {
+                    receipt,
+                    pending: true,
+                    until: None,
+                });
+            }
+            Ok(Status::Idle) => {}
+            Err(error) => self.notify(format!("Cannot check cleanup: {error}")),
+        }
+        if reload {
+            let track = self.row(self.here.cursor.index).map(|e| e.id);
+            match self.reload(track, true).and_then(|_| self.scan.status()) {
+                Ok(state) => self.state = state,
+                Err(error) => self.notify(format!("Cannot update view: {error}")),
             }
         }
-        self.restore_marks();
-        Ok(true)
+        if !self.deleting {
+            self.restore_marks();
+        }
+        true
+    }
+
+    fn visible_outcome(&self) -> Option<&Receipt> {
+        let result = self.outcome.as_ref()?;
+        (self.notice.is_none()
+            && self.editing.is_none()
+            && self.popup.is_none()
+            && self.anchor.is_none()
+            && (result.pending || result.until.is_some()))
+        .then_some(&result.receipt)
     }
 
     fn finish_reflow(&mut self) {
+        self.release = None;
         if self.motion.phase == Phase::Done {
-            self.motion.play(Phase::Receipt, self.motion.amount);
-            self.chart.update(&self.view, self.here.query.depth);
+            self.motion.phase = Phase::Still;
         }
     }
 
@@ -911,7 +1143,7 @@ impl<'a> App<'a> {
         {
             return Ok(());
         }
-        self.finish_reflow();
+        self.arrival = None;
         self.notice = None;
         if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, Char('c' | 'd')) {
             self.quit = true;
@@ -926,7 +1158,6 @@ impl<'a> App<'a> {
             if key.modifiers == KeyModifiers::SHIFT
                 && matches!(key.code, Up | Down)
                 && self.popup.is_none()
-                && !self.deleting
             {
                 if self.start_selection() {
                     self.move_by(if key.code == Up { -1 } else { 1 });
@@ -1033,6 +1264,22 @@ impl<'a> App<'a> {
             }
             Char('i') => self.info(self.selected().unwrap_or(&self.view.current).id)?,
             Char('I') => self.info(self.view.current.id)?,
+            Char('e') => {
+                if let Some(result) = &mut self.outcome {
+                    let receipt = &result.receipt;
+                    let message = if receipt.detail.is_empty() {
+                        receipt.message.clone()
+                    } else {
+                        format!("{}\n\n{}", receipt.message, receipt.detail)
+                    };
+                    result.until = None;
+                    self.popup = Some(Popup::Report(message));
+                    self.scroll = 0;
+                } else {
+                    self.notify("No cleanup result yet");
+                }
+            }
+            Char('c' | 'C') if self.deleting => self.notify("Cleanup in progress · keep browsing"),
             Char('c' | 'C') => {
                 if !self.marks_loaded {
                     self.restore_marks();
@@ -1106,6 +1353,7 @@ impl<'a> App<'a> {
                 let next = depth.saturating_add_signed(delta).clamp(1, 6);
                 if *depth != next {
                     *depth = next;
+                    self.finish_reflow();
                     self.load(None)?;
                 }
             }
@@ -1125,7 +1373,7 @@ impl<'a> App<'a> {
 
     fn mouse(&mut self, mouse: MouseEvent, zones: &Zones) -> io::Result<bool> {
         use MouseEventKind::*;
-        let hit = zones.pick(mouse.column as usize, mouse.row as usize, &self.chart);
+        let hit = zones.pick(mouse.column as usize, mouse.row as usize, self);
         if self.reviewing_delete() {
             match mouse.kind {
                 ScrollUp => self.move_by(-1),
@@ -1151,7 +1399,9 @@ impl<'a> App<'a> {
         if matches!(mouse.kind, Up(_)) || (mouse.kind == Moved && self.hover == hit) {
             return Ok(false);
         }
-        self.finish_reflow();
+        if hit.is_some() || mouse.kind != Moved {
+            self.arrival = None;
+        }
         if matches!(mouse.kind, ScrollUp | ScrollDown) {
             if !matches!(hit, Some(Hit::Arc(_))) {
                 self.arc = None;
@@ -1295,7 +1545,7 @@ pub fn run(scan: &mut Session) -> io::Result<()> {
         if now >= refresh {
             if app.reviewing_delete() {
                 dirty |= app.deadline().is_some();
-            } else if app.deleting && app.poll_cleanup()? {
+            } else if app.deleting && app.poll_cleanup() {
                 dirty = true;
             } else if app.view.scanning && app.anchor.is_none() {
                 app.refresh()?;
@@ -1320,12 +1570,13 @@ pub fn run(scan: &mut Session) -> io::Result<()> {
         if app.motion.phase == Phase::Done && !drawing {
             app.finish_reflow();
             dirty = true;
+        } else if app.motion.phase != Phase::Done {
+            app.release = None;
         }
-        if app.motion.phase == Phase::Receipt
-            && app.pending_ack.is_none()
-            && app.motion.time() > 3.8
+        if let Some(result) = &mut app.outcome
+            && result.until.is_some_and(|until| now >= until)
         {
-            app.motion.phase = Phase::Still;
+            result.until = None;
             dirty = true;
         }
         if drawing && now >= app.motion.next {
@@ -1339,9 +1590,12 @@ pub fn run(scan: &mut Session) -> io::Result<()> {
             app.wide = metrics.w >= 72 && metrics.h >= 17;
             app.motion.next =
                 Instant::now() + Duration::from_millis(if app.pixels { 42 } else { 30 });
-            app.chart.animate(&app.motion);
             let layout = Layout::new(&app, metrics);
             app.fit(layout.page())?;
+            app.release
+                .as_mut()
+                .unwrap_or(&mut app.chart)
+                .animate(&app.motion);
             frame.reset(metrics.w, metrics.h);
             zones.reset();
             out.clear();
@@ -1365,11 +1619,17 @@ pub fn run(scan: &mut Session) -> io::Result<()> {
             dirty = false;
             if metrics.w >= 22
                 && metrics.h >= 8
-                && let Some(id) = app.pending_ack.take()
-                && let Err(error) = app.scan.ack_cleanup(&id)
+                && app.visible_outcome().is_some()
+                && let Some(result) = &mut app.outcome
+                && result.pending
             {
-                app.notify(format!("Cannot dismiss result: {error}"));
-                dirty = true;
+                result.pending = false;
+                let millis = if result.receipt.success { 3800 } else { 9000 };
+                result.until = Some(Instant::now() + Duration::from_millis(millis));
+                if let Err(error) = app.scan.ack_cleanup(&result.receipt.id) {
+                    app.notify(format!("Cannot dismiss result: {error}"));
+                    dirty = true;
+                }
             }
         }
         if let Some(Popup::Delete { drawn, .. }) = &mut app.popup

@@ -3,7 +3,7 @@ use std::io;
 use crossterm::{event::KeyCode, terminal};
 
 use super::COUNTDOWN;
-use super::chart::{Chart, Geometry, Renderer};
+use super::chart::{Geometry, Renderer};
 use super::motion::{Phase, ease};
 use super::paint::{
     BG, COLORS, Canvas, Color, FAINT, GOLD, INK, LINE, MINT, Rect, SUB, split_at_width, tail, width,
@@ -61,13 +61,19 @@ impl Zones {
         self.add(x, y, w, Hit::Key(KeyCode::Char(key)));
     }
 
-    pub fn pick(&self, x: usize, y: usize, chart: &Chart) -> Option<Hit> {
-        self.regions
+    pub fn pick(&self, x: usize, y: usize, app: &App) -> Option<Hit> {
+        let hit = self
+            .regions
             .iter()
             .rev()
             .find(|(rect, _)| rect.contains(x, y))
             .map(|(_, hit)| *hit)
-            .or_else(|| self.plot?.hit(chart, x, y))
+            .or_else(|| self.plot?.hit(app.plot_chart(), x, y))?;
+        match (hit, &app.release) {
+            (Hit::Arc(slot), Some(old)) => old.live_slot(slot, &app.chart).map(Hit::Arc),
+            (Hit::Up, _) if !app.can_ascend() => None,
+            _ => Some(hit),
+        }
     }
 }
 
@@ -188,8 +194,8 @@ impl Layout {
             c.center(0, c.h / 2, c.w, "Resize · Ctrl-C quits", MINT, true);
             return Ok(());
         }
-        self.header(app, c);
-        if self.chart.is_none() || app.chart.first().is_none() {
+        self.header(app, c, zones);
+        if self.chart.is_none() || app.plot_chart().first().is_none() {
             renderer.clear(out)?;
         }
         let deleting = matches!(app.popup, Some(Popup::Delete { .. }));
@@ -234,13 +240,29 @@ impl Layout {
         Ok(())
     }
 
-    fn header(&self, app: &App, c: &mut Canvas) {
+    fn header(&self, app: &App, c: &mut Canvas, zones: &mut Zones) {
         let v = &app.view;
         let y = usize::from(self.spacious);
         let x = self.pad;
         let end = c.w - x;
         if c.h >= 14 {
             c.line(x, y + 1, end - x);
+        }
+        if let Some(receipt) = app.visible_outcome() {
+            let color = if receipt.success { MINT } else { GOLD };
+            let details = if end - x < 36 { "e More" } else { "e Details" };
+            let at = c.right(end, y, end - x, details, color);
+            let mut left = x;
+            if at - x >= width(&receipt.message) + 16 {
+                left = c.title(x, y, 11, "◎ diskbloom", MINT) + 3;
+            }
+            if receipt.success && at - left >= width(&receipt.message) + 3 {
+                c.put(left, y, '✓', MINT);
+                left += 2;
+            }
+            c.title(left, y, at - left - 1, &receipt.message, color);
+            zones.key(left, y, end - left, 'e');
+            return;
         }
         if let Some((notice, _)) = &app.notice
             && width(notice) + 13 > end - x
@@ -250,10 +272,6 @@ impl Layout {
         }
         let start = c.title(x, y, 11, "◎ diskbloom", MINT) + if c.w >= 104 { 5 } else { 2 };
         let room = end - start;
-        if app.popup.is_some() && matches!(app.motion.phase, Phase::Done | Phase::Receipt) {
-            c.right(end, y, room, &app.motion.receipt, MINT);
-            return;
-        }
         if let Some((notice, _)) = &app.notice {
             c.right(end, y, room, notice, MINT);
             return;
@@ -324,7 +342,7 @@ impl Layout {
             } else {
                 MINT.mix(SUB, 0.54)
             };
-            c.put(pos + col, y, '━', color);
+            c.shade(pos + col, y, 1, color);
         }
     }
 
@@ -353,13 +371,15 @@ impl Layout {
                 (']', '›', !app.future.is_empty()),
             ] {
                 c.put(x, y, icon, if enabled { MINT } else { FAINT });
-                zones.key(x, y, 2, key);
+                if enabled {
+                    zones.key(x, y, 2, key);
+                }
                 x += 2;
             }
             x += 1;
         }
         let v = &app.view;
-        if !v.ancestors.is_empty() && end >= x + 7 {
+        if app.can_ascend() && end >= x + 7 {
             c.put(x, y, '↑', MINT);
             zones.add(x, y, 2, Hit::Up);
             x += 3;
@@ -411,21 +431,26 @@ impl Layout {
         } else {
             0.0
         };
-        let g = Geometry::new(rect, self.screen.aspect, scale, app.chart.visible_depth());
-        let active = app.visible_arc();
-        let color = active.map_or(MINT, |s| app.chart.get(s).color);
+        let chart = app.plot_chart();
+        let g = Geometry::new(rect, self.screen.aspect, scale, chart.visible_depth());
         let current = &app.view.current;
         let entry = app.selected().unwrap_or(current);
+        let active = if app.release.is_some() {
+            chart.find(entry.id)
+        } else {
+            app.visible_arc()
+        };
+        let color = active.map_or(MINT, |s| chart.get(s).color);
         let middle = g.rect.y + g.rect.h / 2;
-        let up = if current.id == 0 { "Home" } else { "↑ Up" };
+        let up = if app.can_ascend() { "↑ Up" } else { "Home" };
         let up_color = if app.hover == Some(Hit::Up) {
             MINT
         } else {
             SUB
         };
         zones.plot = Some(g);
-        if app.chart.first().is_some() {
-            renderer.draw(c, out, &app.chart, g, active)?;
+        if chart.first().is_some() {
+            renderer.draw(c, out, chart, g, active)?;
             let side = ((g.hole - 0.4) * 2.0) as usize;
             let label = |c: &mut Canvas, y, n, s: &str, color, bold| {
                 c.center(g.rect.x + (g.rect.w - n) / 2, y, n, s, color, bold);
@@ -434,7 +459,6 @@ impl Layout {
             let (top, size, low, tint) = match motion.phase {
                 Phase::Drain => ("Deleting", motion.seconds(), "Esc cancel", RED),
                 Phase::Review => ("Selected", bytes(motion.amount), "", RED),
-                Phase::Done => ("Deleted", bytes(motion.amount), "", MINT),
                 Phase::Cancel if motion.active() => ("Kept", bytes(motion.amount), "", MINT),
                 _ => (current.name.as_str(), bytes(current.bytes), up, INK),
             };
@@ -471,10 +495,7 @@ impl Layout {
         if self.list.is_none()
             && (!app.marks.is_empty()
                 || app.deleting
-                || matches!(
-                    app.motion.phase,
-                    Phase::Done | Phase::Receipt | Phase::Pick | Phase::Undo
-                ))
+                || matches!(app.motion.phase, Phase::Done | Phase::Pick | Phase::Undo))
         {
             self.collector(app, c, zones, area);
             return Ok(());
@@ -577,7 +598,9 @@ impl Layout {
             }
             let color = if app.marks.is_empty() { FAINT } else { MINT };
             let next = c.title(x, y, 12, "X Clear list", color);
-            zones.key(x, y, next - x, 'X');
+            if !app.marks.is_empty() {
+                zones.key(x, y, next - x, 'X');
+            }
             let note = if area.w >= 63 {
                 "Files stay on disk. Clearing frees no space."
             } else if area.w >= 33 {
@@ -1009,11 +1032,17 @@ impl Layout {
             zones.add(at, y, end - at, Hit::Key(KeyCode::Esc));
             return;
         }
+        let m = &app.motion;
+        if m.phase == Phase::Done && c.h >= 22 {
+            let t = m.wave().t;
+            for i in 0..area.w {
+                let q = (i as f32 / area.w as f32 - 0.5).abs() * 2.0;
+                let l = (1.0 - (q - t * 1.46 + 0.23).abs() * 2.3).clamp(0., 1.);
+                c.put(area.x + i, y - 1, '━', LINE.mix(MINT, l));
+            }
+        }
         if app.deleting {
-            let caption = if app.review { "‹ Back" } else { "C Review" };
-            let stop = c.title(area.x, y, area.w, caption, MINT);
-            zones.key(area.x, y, stop - area.x, 'c');
-            c.right(end, y, end - stop, "Deleting…", RED);
+            c.text(area.x, y, area.w, "Background cleanup", SUB);
             return;
         }
         if let Some(range) = app.selection() {
@@ -1026,20 +1055,6 @@ impl Layout {
             );
             if stop + 2 + width(&pos) <= end {
                 c.right(end, y, end - stop, &pos, SUB);
-            }
-            return;
-        }
-        let m = &app.motion;
-        if matches!(m.phase, Phase::Done | Phase::Receipt) {
-            let msg = format!("✓  {}", m.receipt);
-            c.title(area.x, y, area.w, &msg, MINT);
-            if m.phase == Phase::Done && c.h >= 22 {
-                let t = m.wave().t;
-                for i in 0..area.w {
-                    let q = (i as f32 / area.w as f32 - 0.5).abs() * 2.0;
-                    let l = (1.0 - (q - t * 1.46 + 0.23).abs() * 2.3).clamp(0., 1.);
-                    c.put(area.x + i, y - 1, '━', LINE.mix(MINT, l));
-                }
             }
             return;
         }
@@ -1236,7 +1251,17 @@ impl Layout {
             1
         };
         for &(key, title, action) in actions {
-            if app.deleting && matches!(action, Backspace | Char('v')) {
+            if app.deleting && matches!(action, Backspace | Char('v' | 'c')) {
+                continue;
+            }
+            if action == Esc
+                && app.popup.is_none()
+                && app.editing.is_none()
+                && app.anchor.is_none()
+                && !app.review
+                && !app.can_ascend()
+                && app.here.query.search.is_empty()
+            {
                 continue;
             }
             let len = width(key) + width(title) + 1;
@@ -1365,18 +1390,19 @@ impl Layout {
             }
         }
         app.scroll = app.scroll.min(display.len().saturating_sub(rows));
-        c.title(x, head, span - 4, title, INK);
         c.right(x + span, head, 3, "×", MINT);
         zones.add(x + span - 3, head, 3, Hit::Key(KeyCode::Esc));
-        if display.len() > rows && span > 36 {
-            c.right(
-                x + span - 4,
+        let mut stop = x + span - 4;
+        if display.len() > rows {
+            stop = c.right(
+                stop,
                 head,
-                12,
+                (span - 4) / 2,
                 &format!("{} / {}", app.scroll + 1, display.len()),
                 SUB,
-            );
+            ) - 1;
         }
+        c.title(x, head, stop - x, title, INK);
         for (i, &(key, text)) in display.iter().skip(app.scroll).take(rows).enumerate() {
             let y = start + i;
             let col = if key.is_empty() { 0 } else { column };
@@ -1505,6 +1531,7 @@ const HELP: &[(&str, &str)] = &[
         "Review permanent deletion · Enter starts the 3-second countdown",
     ),
     ("Esc", "Cancel deletion during review or countdown"),
+    ("e", "Last cleanup result · full details"),
     (
         "↑ ↓  or  k j",
         "Move through entries or around the focused ring",
@@ -1514,7 +1541,10 @@ const HELP: &[(&str, &str)] = &[
         "←  or  h",
         "Parent folder · click the chart center to go up",
     ),
-    ("[  ]  ~", "Back · forward · scan root"),
+    (
+        "[  ]  ~",
+        "Back · forward · scan root (each has its own collector)",
+    ),
     ("PgUp PgDn", "Page up / down"),
     ("Home End  g G", "First / last item"),
     ("Tab", "Switch between list and rings"),
@@ -1525,7 +1555,10 @@ const HELP: &[(&str, &str)] = &[
     ("+  −", "Show more / fewer rings (1–6)"),
     ("V", "Split · list · chart"),
     ("/", "Find names in this subtree · Enter keeps the results"),
-    ("Esc", "Go up · clear search or close a panel first"),
+    (
+        "Esc",
+        "Close panels or clear search first · go up past the scan root",
+    ),
     ("R", "Refresh index · load a completed update"),
     (
         "s  r",

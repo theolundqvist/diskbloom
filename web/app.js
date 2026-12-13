@@ -103,12 +103,11 @@ function announce(message) {
 }
 
 let restarting = false;
-function restart(message) {
+function restart() {
   if (restarting) return;
   restarting = true;
   stopLoading();
   cancelDelete();
-  if (message && !sessionStorage.getItem('diskbloom-report')) sessionStorage.setItem('diskbloom-report', message);
   location.reload();
 }
 
@@ -128,7 +127,6 @@ async function api(route, args, { signal, post, revision, clear, epoch = view?.e
   if (!response.ok) {
     const error = new Error(await response.text());
     error.status = response.status;
-    if (error.status === 409 && post && route !== 'delete' && route !== 'ack') restart(error.message);
     throw error;
   }
   return response.json();
@@ -260,8 +258,8 @@ const map = (() => {
     $('hub').style.setProperty('--diameter', `${r * 2}px`);
   }
 
-  const titles = { review: 'Selected', drain: 'Deleting', cancel: 'Kept', done: 'Deleted' };
-  const durations = { pick: 560, undo: 560, cancel: 570, done: 760 };
+  const titles = { review: 'Selected', drain: 'Deleting', cancel: 'Kept' };
+  const durations = { pick: 560, undo: 560, cancel: 570, release: 760 };
   const label = el('span'), metric = el('strong'), hint = el('small', '', 'Esc cancel');
   const coral = [255, 153, 113], rose = [187, 64, 93];
 
@@ -273,7 +271,6 @@ const map = (() => {
   function clearWave() {
     if (!wave) return;
     clearTimeout(wave.timer);
-    wave.resolve?.();
     wave = null;
     label.remove();
     metric.remove();
@@ -296,7 +293,7 @@ const map = (() => {
         wave.outer = Math.max(wave.outer, arc.outer);
       }
     }
-    if (wave.phase === 'done') planRelease(all);
+    if (wave.phase === 'release') planRelease(all);
   }
 
   function planRelease(all) {
@@ -314,6 +311,7 @@ const map = (() => {
         slash = entry.path.indexOf('/', slash + 1);
       }
     }
+    $('hub-size').textContent = size(Math.max(0, bytes));
     const scale = bytes > 0 ? turn / bytes : 0;
     const cursor = [0];
     for (const arc of scene.arcs.values()) {
@@ -326,9 +324,9 @@ const map = (() => {
   }
 
   function tide(phase, entries, { deadline = 0, excluded } = {}) {
-    clearWave();
     const picking = phase === 'pick' || phase === 'undo';
-    if (picking && reducedMotion.matches) return;
+    if (picking && (reducedMotion.matches || wave?.phase === 'release')) return;
+    clearWave();
     const locked = !picking && phase !== 'cancel';
     const duration = deadline ? deletion.duration : durations[phase];
     const start = deadline ? deadline - duration : performance.now();
@@ -339,7 +337,7 @@ const map = (() => {
       animation = null;
       setHub(scene.hub);
     } else wave.timer = setTimeout(clearWave, duration);
-    if (!picking) {
+    if (titles[phase]) {
       $('hub-name').hidden = $('hub-size').hidden = $('hub-up').hidden = true;
       label.textContent = titles[phase];
       metric.style.color = phase === 'review' || phase === 'drain' ? 'var(--red)' : 'var(--mint)';
@@ -349,23 +347,31 @@ const map = (() => {
     }
     markWave();
     schedule();
-    if (phase === 'done') {
-      if (reducedMotion.matches || document.hidden) return Promise.resolve();
-      return new Promise(resolve => { wave.resolve = resolve; });
-    }
   }
 
   function release(t) {
-    const p = .5 - .5 * Math.cos(Math.PI * t);
+    const p = wave.progress = .5 - .5 * Math.cos(Math.PI * t);
     const fade = Math.max(0, 1 - t * 5), light = mix(.32, 1, clamp(t * 2, 1));
-    for (const arc of scene.arcs.values()) {
-      if (arc.marked && !fade) continue;
-      ctx.globalAlpha = arc.marked ? fade : light;
-      segment(mix(arc.start, arc.toStart, p), mix(arc.end, arc.toEnd, p),
-        arc.inner, arc.outer, arc.marked ? '#45202a' : arc.base, false);
+    if (fade || !wave.from) {
+      for (const arc of (wave.source || scene).arcs.values()) {
+        if (arc.marked ? !fade : wave.from) continue;
+        ctx.globalAlpha = arc.marked ? fade : light;
+        segment(mix(arc.start, arc.toStart, p), mix(arc.end, arc.toEnd, p),
+          arc.inner, arc.outer, arc.marked ? '#45202a' : arc.base, false);
+      }
+    }
+    if (wave.from) {
+      for (const arc of scene.arcs.values()) {
+        const a = wave.from.get(arc.item.path);
+        ctx.globalAlpha = a ? light : p;
+        if (a) {
+          segment(mix(a.start, arc.start, p), mix(a.end, arc.end, p),
+            mix(a.inner, arc.inner, p), mix(a.outer, arc.outer, p), rgb(a.tint, arc.tint, p), false);
+        } else segment(arc.start, arc.end, arc.inner, arc.outer, arc.base, false);
+      }
+      if (t === 1) clearWave();
     }
     ctx.globalAlpha = 1;
-    if (t === 1) wave.resolve?.();
   }
 
   function ripple(t) {
@@ -394,9 +400,6 @@ const map = (() => {
     return ink;
   }
 
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) wave?.resolve?.();
-  });
   reducedMotion.addEventListener('change', () => { if (wave) schedule(); });
 
   function paint(now) {
@@ -419,10 +422,10 @@ const map = (() => {
     if (pointer) hover();
     frame = 0;
     let ink;
-    if (wave && (wave.outer > wave.inner || wave.phase === 'done')) {
+    if (wave && (wave.outer > wave.inner || wave.phase === 'release')) {
       const t = !wave.duration || reducedMotion.matches ? 1 : clamp((now - wave.start) / wave.duration, 1);
       if (t < 1) schedule();
-      if (wave.phase === 'done') return release(t);
+      if (wave.phase === 'release') return release(t);
       ink = ripple(t);
     }
     for (const arc of scene.arcs.values()) {
@@ -439,12 +442,23 @@ const map = (() => {
     ctx.globalAlpha = 1;
   }
 
-  function update(animate) {
+  function update(animate, { resizing, newEpoch, navigate } = {}) {
     const before = scene;
     scene = layout(view);
     focus = null;
-    if (wave) {
-      if (!wave.locked && before.id !== scene.id) clearWave();
+    if (wave?.phase === 'release') {
+      if (navigate) {
+        if (!wave.from) animate = false;
+        clearWave();
+      } else if (resizing && !wave.from) markWave();
+      else if (!wave.from) {
+        // A fresh epoch can reassign IDs while the same sweep is still on screen.
+        wave.source = before;
+        wave.from = new Map();
+        for (const arc of before.arcs.values()) if (!arc.marked) wave.from.set(arc.item.path, arc);
+      }
+    } else if (wave) {
+      if (newEpoch || (!wave.locked && before.id !== scene.id)) clearWave();
       else markWave();
     }
     animation = animate && before && !wave?.locked && !reducedMotion.matches ? transition(before, scene) : null;
@@ -465,18 +479,32 @@ const map = (() => {
     gap = Math.min(1.6, Math.max(.85, radius * .005));
     if (view) {
       const id = focus?.item.id;
-      update(false);
+      update(false, { resizing: true });
       focus = scene.arcs.get(id);
     }
   }
 
   function hit(point) {
-    if (!scene || animation || (wave?.locked && wave.phase !== 'done')) return;
+    if (!scene || animation || (wave?.locked && wave.phase !== 'release')) return;
     const x = point.x - width / 2, y = point.y - height / 2;
     const r = Math.hypot(x, y);
     if (r < scene.hub || r > radius) return;
     const angle = (Math.atan2(y, x) + turn * 1.25) % turn;
     for (const arc of scene.arcs.values()) {
+      if (wave?.phase === 'release') {
+        const p = wave.progress || 0;
+        if (!wave.from) {
+          if (!arc.marked && r >= arc.inner && r < arc.outer &&
+              angle >= mix(arc.start, arc.toStart, p) && angle < mix(arc.end, arc.toEnd, p)) return arc.item;
+          continue;
+        }
+        const a = wave.from.get(arc.item.path);
+        if (a) {
+          if (r >= mix(a.inner, arc.inner, p) && r < mix(a.outer, arc.outer, p) &&
+              angle >= mix(a.start, arc.start, p) && angle < mix(a.end, arc.end, p)) return arc.item;
+          continue;
+        }
+      }
       if (r >= arc.inner && r < arc.outer && angle >= arc.start && angle < arc.end) return arc.item;
     }
   }
@@ -568,7 +596,11 @@ const map = (() => {
     for (const arc of scene.arcs.values()) if (arc.item.path === path) return arc.item;
   }
 
-  return { update, highlight, branch, tide, clock, clearWave, byPath, focused: () => !!focus, empty: () => !scene.arcs.size };
+  function clearPick() {
+    if (wave?.phase === 'pick' || wave?.phase === 'undo') clearWave();
+  }
+
+  return { update, highlight, branch, tide, clock, clearPick, byPath, focused: () => !!focus, empty: () => !scene.arcs.size };
 })();
 
 function accent(entry) {
@@ -731,7 +763,8 @@ function renderList() {
   }
   list.replaceChildren(fragment);
   $('empty').hidden = !!items.length;
-  if (!items.length) {
+  if (!items.length && total) $('empty').replaceChildren();
+  else if (!items.length) {
     const message = search ? 'No matching files or folders' : view.scanning ? 'Scanning…' :
       current.errors ? 'Could not read all contents' : 'This folder is empty';
     $('empty').replaceChildren(icon(search ? 'find' : 'folder'), el('span', '', message));
@@ -741,13 +774,13 @@ function renderList() {
       $('empty').append(clear);
     }
   }
-  $('pages').hidden = total <= limit;
+  $('pages').hidden = total <= limit || !items.length;
   $('previous').disabled = !offset;
   $('next').disabled = offset + items.length >= total;
   $('range').textContent = `${number.format(offset + 1)}–${number.format(offset + items.length)} of ${number.format(total)}`;
 }
 
-let rootBreakdown = [], renderedDepth;
+let rootBreakdown = [], renderedDepth, projectionChanged = false;
 function renderDisk() {
   const root = view.ancestors[0] || view.current;
   const { capacity, available, scanned, elapsed_ms } = view;
@@ -845,21 +878,26 @@ window.addEventListener('popstate', event => {
 function stopLoading() {
   clearTimeout(pollTimer);
   clearTimeout(searchTimer);
-  pendingView?.abort();
+  pendingView?.controller.abort();
   pendingView = null;
+}
+
+function connectionError(message, retry) {
+  $('problem').textContent = message;
+  $('connection').hidden = false;
+  $('retry').onclick = retry;
 }
 
 async function load(options = {}) {
   stopLoading();
   if (!options.poll && !options.rangePage && !range?.review) cancelRange();
   const controller = new AbortController();
-  pendingView = controller;
+  pendingView = { controller, options };
   syncControls();
   $('connection').hidden = true;
   $('items').setAttribute('aria-busy', 'true');
   const { signal } = controller;
   const destination = historyEntries[position];
-  const result = deletion?.result;
   let request = query, data, saved, cleanup;
   try {
     let epoch = view?.epoch;
@@ -871,8 +909,10 @@ async function load(options = {}) {
     }
     if (!view) cleanup = await api('cleanup', {}, { signal });
     data = await api('view', request, { signal, epoch });
-    if (!view || view.epoch !== data.epoch || view.refreshing !== data.refreshing || (result && !data.refreshing)) {
-      saved = data.refreshing || cleanup?.state === 'running' ? [] : await api('saved', {}, { signal, epoch: data.epoch });
+    if (signal.aborted || restarting) return;
+    if (!view || view.epoch !== data.epoch) {
+      collectionRead?.abort();
+      saved = cleanup?.state === 'running' || cleanupBusy() ? [] : await api('saved', {}, { signal, epoch: data.epoch });
     }
   } catch (error) {
     if (signal.aborted || restarting) return;
@@ -881,28 +921,28 @@ async function load(options = {}) {
     pendingView = null;
     $('loading').hidden = true;
     $('items').removeAttribute('aria-busy');
-    $('problem').textContent = data ? `Cannot load the collector: ${error.message}` :
-      'Cannot reach the scan. Make sure Diskbloom is still running.';
-    $('connection').hidden = false;
-    $('retry').onclick = () => load(options);
+    connectionError(data ? `Cannot load the collector: ${error.message}` :
+      'Cannot reach the scan. Make sure Diskbloom is still running.', () => load(options));
     return;
   }
   if (signal.aborted || restarting) return;
-  if (result !== deletion?.result) return load(options);
-  if (options.reveal && !query.search && !data.items.some(item => item.path === options.selection)) {
+  const redirected = request.id !== data.current.id || (destination.path && destination.path !== data.current.path);
+  if (redirected) request = { ...request, id: data.current.id };
+  if (options.reveal && !redirected && !query.search && !data.items.some(item => item.path === options.selection)) {
     query = { ...query, search: options.reveal };
     return load(options);
   }
-  if (query.offset && query.offset >= data.total) {
+  if (request.offset && (redirected || request.offset >= data.total)) {
     cancelRange();
-    query = { ...query, offset: Math.max(0, Math.ceil(data.total / limit) - 1) * limit };
-    return load(options);
+    query = { ...query, offset: redirected ? 0 : Math.max(0, Math.ceil(data.total / limit) - 1) * limit };
+    return load({ ...options, keep: false, last: !redirected && (!compact.matches || options.keyboard), top: 0 });
   }
   const previous = view;
   const sameEpoch = previous?.epoch === data.epoch;
   const sameFolder = previous?.current.path === data.current.path;
+  const projected = projectionChanged;
   const keep = options.keep && sameFolder;
-  if (range && (!sameEpoch || data.refreshing || !sameFolder)) cancelRange();
+  if (range && (!sameEpoch || !sameFolder)) cancelRange();
   if (range && !range.review) {
     const page = range.pages.get(request.offset);
     if ((!page || range.pages.size > 1) && (previous.scanned !== data.scanned || previous.total !== data.total) ||
@@ -911,37 +951,31 @@ async function load(options = {}) {
       range.pages.set(request.offset, data.items);
     }
   }
-  if (result && !data.refreshing) {
-    if (result.success && sameFolder && deletion.query === query && deletion.epoch === previous.epoch &&
-        !document.hidden && !reducedMotion.matches) {
-      signal.addEventListener('abort', map.clearWave, { once: true });
-      await map.tide('done', deletion.entries);
-      if (signal.aborted || restarting) return;
-      map.clearWave();
-    }
-    deletion = null;
-  }
   pendingView = null;
   const oldFocus = $('items').contains(document.activeElement);
   const top = keep ? $('items').scrollTop : options.top || 0;
   const path = keep ? selected?.path : options.selection;
+  const index = keep && activeRow ? Number(activeRow.dataset.index) : 0;
   if (previous && !sameEpoch) {
     cancelDelete();
-    map.clearWave();
-    collectionRead?.abort();
-    rootBreakdown = [];
+    clearPulse();
+    retrySave = null;
   }
+  if (!sameEpoch || projected) rootBreakdown = [];
   renderedQuery = query = request;
   Object.assign(destination, { query, path: data.current.path, epoch: data.epoch });
   view = data;
   if (cleanup?.state === 'running') {
-    deletion = { executing: true };
-    setTimeout(pollCleanup, 600);
+    const task = deletion = { executing: true };
+    showCleanup('Cleanup in background');
+    setTimeout(() => pollCleanup(task), 600);
   }
-  if (!sameEpoch || !sameFolder || (previous.scanning && !previous.refreshing) ||
-      ((previous.refreshing || result) && !data.refreshing) || renderedDepth !== query.depth) {
-    map.update(sameEpoch && !options.poll && !result);
+  if (!sameEpoch || !sameFolder || projected || (previous.scanning && !previous.refreshing) ||
+      (previous.refreshing && !data.refreshing) || renderedDepth !== query.depth) {
+    const navigate = options.navigate || renderedDepth !== query.depth;
+    map.update(sameEpoch && !options.poll && (!projected || navigate), { newEpoch: !sameEpoch, navigate });
     renderedDepth = query.depth;
+    projectionChanged = false;
   }
   if (!sameEpoch || !sameFolder) renderFolder();
   else $('hub-size').textContent = size(data.current.bytes);
@@ -950,15 +984,16 @@ async function load(options = {}) {
   function findEntry(path) {
     return data.current.path === path ? data.current : data.items.find(entry => entry.path === path) || map.byPath(path);
   }
-  if (!sameEpoch && $('details').open) {
+  if ((!sameEpoch || projected) && $('details').open) {
     const entry = findEntry(inspected.path);
     if (entry) details(entry);
     else $('details').close();
   }
-  const choice = (path && findEntry(path)) || (options.last ? data.items.at(-1) : data.items[0]) || data.current;
+  const choice = (path && findEntry(path)) ||
+    (options.last ? data.items.at(-1) : data.items[Math.min(index, data.items.length - 1)]) || data.current;
   selected = null;
   select(choice);
-  $('items').scrollTop = top;
+  $('items').scrollTop = options.last && !compact.matches ? $('items').scrollHeight : top;
   $('items').removeAttribute('aria-busy');
   if (options.navigate && compact.matches) window.scrollTo({ top: 0, behavior: 'instant' });
   if (options.keyboard || options.reveal || (oldFocus && !compact.matches)) focusRow();
@@ -966,7 +1001,7 @@ async function load(options = {}) {
   if (saved) {
     restoreNeeded = false;
     applyCollection(saved);
-  } else if (previous.scanning) refreshCollection(!data.scanning);
+  } else if (previous?.scanning && !previous.refreshing) refreshCollection(!data.scanning);
   if (cleanup?.state === 'finished') showReceipt(cleanup);
   if (data.scanning || data.refreshing) pollTimer = setTimeout(() => load({ keep: true, poll: true }), 850);
 }
@@ -1056,12 +1091,12 @@ function rangeKey(event, row, review = false) {
     return true;
   }
   if (key !== 'v' && !extend) return false;
-  if (!row || deletion || view.refreshing || (!review && query !== renderedQuery) || (key === 'v' && event.repeat)) return true;
+  if (!row || deletion || (!review && query !== renderedQuery) || (key === 'v' && event.repeat)) return true;
   const index = Number(row.dataset.index);
   const anchor = review ? index : query.offset + index;
   if (pulseTimer) {
     clearPulse();
-    map.clearWave();
+    map.clearPick();
   }
   if (!review) {
     select(view.items[index]);
@@ -1225,7 +1260,8 @@ function updateCollectButton(button, entry) {
   button.disabled = cleanupBusy();
   const direct = collectedIds.has(entry.id);
   const included = !direct && contains(entry);
-  const action = direct ? 'Remove from collector' : included ? 'Included in a collected folder' : 'Add to collector';
+  const action = button.disabled ? 'Collector available after cleanup' :
+    direct ? 'Remove from collector' : included ? 'Included in a collected folder' : 'Add to collector';
   button.setAttribute('aria-label', `${action}: ${entry.name}`);
   button.setAttribute('aria-pressed', direct);
   button.classList.toggle('included', included);
@@ -1236,7 +1272,7 @@ function updateCollectButton(button, entry) {
 }
 
 function toggle(entry) {
-  if (deletion || view.refreshing) return;
+  if (deletion) return;
   cancelRange();
   if (collectedIds.has(entry.id)) saveCollection(collected.filter(item => item.id !== entry.id));
   else collect([entry]);
@@ -1289,7 +1325,7 @@ function ids() {
 }
 
 function saveCollection(next, clear = false) {
-  if (restarting || deletion || view.refreshing) return;
+  if (restarting || deletion) return;
   if (!deleteKey) return report($('delete-hint').textContent);
   collectionRead?.abort();
   retrySave = null;
@@ -1302,13 +1338,19 @@ function saveCollection(next, clear = false) {
   } else if (next.length < previous.length) {
     pulse(false, previous.filter(entry => !collectedIds.has(entry.id)), before - collectedBytes);
   }
-  const change = ++revision;
-  const request = api('saved', { ids: ids() }, { post: true, revision: change, clear })
+  const change = ++revision, epoch = view.epoch;
+  const request = api('saved', { ids: ids() }, { post: true, revision: change, clear, epoch })
     .then(entries => {
-      if (change === revision && !restarting) applyCollection(entries);
+      if (change === revision && epoch === view.epoch && !restarting) applyCollection(entries);
     })
     .catch(error => {
       if (change !== revision || restarting) return;
+      if (error.status === 409) {
+        if (epoch === view.epoch) rebind();
+        announce('Map changed · check the collector');
+        return;
+      }
+      if (epoch !== view.epoch) return;
       retrySave = () => saveCollection(collected, clear);
       cancelDelete();
       $('collected-size').textContent = 'Not saved';
@@ -1322,9 +1364,18 @@ function saveCollection(next, clear = false) {
   writes.add(request);
 }
 
+function currentOptions() {
+  return pendingView?.options || { keep: query === renderedQuery, poll: true };
+}
+
+function rebind() {
+  cancelDelete();
+  load({ ...currentOptions(), resolve: true });
+}
+
 async function refreshCollection(restore) {
   restoreNeeded ||= restore;
-  if (writes.size || deletion || view.refreshing || retrySave || restarting || (!restoreNeeded && !collected.length)) return;
+  if (writes.size || deletion || retrySave || restarting || (!restoreNeeded && !collected.length)) return;
   collectionRead?.abort();
   const controller = new AbortController();
   collectionRead = controller;
@@ -1335,9 +1386,12 @@ async function refreshCollection(restore) {
     restoreNeeded = false;
     applyCollection(entries);
   } catch (error) {
-    if (!controller.signal.aborted && restoreNeeded && !restarting) {
-      report(`Could not restore the collector: ${error.message}`, () => refreshCollection(true));
-    }
+    if (controller.signal.aborted || !restoreNeeded || restarting) return;
+    if (error.status === 409) return rebind();
+    connectionError(`Could not restore the collector: ${error.message}`, () => {
+      $('connection').hidden = true;
+      refreshCollection(true);
+    });
   }
 }
 
@@ -1358,10 +1412,14 @@ function applyCollection(entries) {
   $('collected-count').textContent = number.format(collected.length);
   $('collected-size').textContent = collected.length ? size(collectedBytes) : 'Empty';
   $('collected-size').title = `${count(collectedBytes, 'byte')} selected`;
+  updateCollectButtons();
+  if ($('collection').open) renderCollection();
+}
+
+function updateCollectButtons() {
   for (const entry of view.items) updateCollectButton(rows.get(entry.id).querySelector('.collect'), entry);
   updateCollectButton($('collect'), selected);
   if ($('details').open) updateCollectButton($('collect-item'), inspected);
-  if ($('collection').open) renderCollection();
 }
 
 function summarizeCollection() {
@@ -1442,17 +1500,12 @@ function report(message, retry) {
 
 let deletion;
 function cleanupBusy() {
-  return !!(deletion?.executing || view.refreshing);
+  return !!deletion?.executing;
 }
 
 function updateDeleteButtons() {
   const busy = cleanupBusy();
-  if ($('review').hidden !== busy) {
-    for (const button of document.querySelectorAll('.collect')) button.disabled = busy;
-  }
   $('review').hidden = $('review').disabled = busy;
-  $('cleanup').hidden = !busy;
-  $('cleanup-status').textContent = deletion?.result || view.refreshing ? 'Refreshing map…' : 'Deleting in background…';
   $('delete').hidden = busy || !collected.length;
   $('delete-hint').hidden = !!deleteKey;
   $('retry-save').hidden = !retrySave;
@@ -1483,7 +1536,7 @@ function cancelDelete() {
 }
 
 async function beginDelete() {
-  if (range || deletion || restarting || !collected.length || view.refreshing) return;
+  if (range || deletion || restarting || !collected.length) return;
   if (!deleteKey) return report($('delete-hint').textContent);
   if (retrySave) return report('Save the collector before deleting.', retrySave);
   if (pulseTimer) clearPulse();
@@ -1525,6 +1578,7 @@ async function beginDelete() {
   } catch (error) {
     if (deletion !== task) return;
     cancelDelete();
+    if (error.status === 409) rebind();
     report(`Cannot delete: ${error.message}`);
   }
 }
@@ -1544,67 +1598,117 @@ async function countdown(task) {
   }
   if (document.hidden) return cancelDelete();
   task.executing = true;
-  task.query = query;
-  task.epoch = view.epoch;
-  task.entries = collected;
+  const entries = collected, epoch = view.epoch;
+  const handoff = api('delete', { ticket: task.ticket }, { post: true, epoch });
+  stopLoading();
   closeReview();
-  map.clearWave();
-  updateDeleteButtons();
+  map.tide('release', entries);
+  showCleanup('Cleanup in background');
+  const stays = entry => !collectedIds.has(entry.id) && !contains(entry);
+  const items = view.items.filter(stays);
+  if (items.length !== view.items.length || !stays(selected)) {
+    const index = Number(activeRow?.dataset.index || 0);
+    const choice = stays(selected) ? selected : items[Math.min(index, items.length - 1)] || view.current;
+    view = { ...view, total: view.total - (view.items.length - items.length), items };
+    renderList();
+    selected = null;
+    select(choice);
+  }
+  restoreNeeded = false;
+  applyCollection([]);
   try {
-    await api('delete', { ticket: task.ticket }, { post: true });
+    await handoff;
   } catch (error) {
-    if (restarting) return;
-    if (error.status && error.status !== 409 && error.status !== 423) {
+    if (restarting || task !== deletion) return;
+    if (error.status && error.status < 500 && error.status !== 423) {
       deletion = null;
-      updateDeleteButtons();
-      if (restoreNeeded) refreshCollection(true);
-      return report(`Cannot delete: ${error.message}`);
+      if (epoch === view.epoch && error.status !== 409) applyCollection(entries);
+      else {
+        updateDeleteButtons();
+        updateCollectButtons();
+        refreshCollection(true);
+      }
+      showCleanup('Deletion did not start', error.message);
+      return reloadCleanup();
     }
     task.error = error.message;
   }
-  pollCleanup();
+  if (restarting || task !== deletion) return;
+  reloadCleanup();
+  pollCleanup(task);
 }
 
-async function pollCleanup() {
+function reloadCleanup() {
+  projectionChanged = true;
+  load(currentOptions());
+}
+
+function expandCleanup(open) {
+  $('cleanup-info').hidden = !open;
+  $('cleanup-details').setAttribute('aria-expanded', open);
+  if (open) $('cleanup-info').focus({ preventScroll: true });
+}
+
+function showCleanup(message, detail, success = false, retry) {
+  expandCleanup(false);
+  $('cleanup').hidden = false;
+  $('cleanup-status').textContent = message;
+  $('cleanup-status').classList.toggle('warning', detail !== undefined && !success);
+  $('cleanup-details').hidden = detail === undefined;
+  $('cleanup-dismiss').hidden = cleanupBusy();
+  $('cleanup-info').textContent = detail ? `${message}\n${detail}` : message;
+  $('cleanup-retry').hidden = !retry;
+  $('cleanup-retry').onclick = retry || null;
+}
+
+$('cleanup-details').onclick = () => expandCleanup($('cleanup-info').hidden);
+$('cleanup-dismiss').onclick = () => {
+  expandCleanup(false);
+  $('cleanup').hidden = true;
+  $('review').focus({ preventScroll: true });
+};
+
+async function pollCleanup(task) {
+  if (task !== deletion || restarting) return;
   if (document.hidden) {
-    document.addEventListener('visibilitychange', pollCleanup, { once: true });
+    document.addEventListener('visibilitychange', () => pollCleanup(task), { once: true });
     return;
   }
   let result;
   try {
     result = await api('cleanup', {});
   } catch (error) {
-    if (restarting) return;
+    if (task !== deletion || restarting) return;
     if (error.status && error.status < 500) {
-      $('cleanup-status').textContent = 'Cleanup status unavailable';
-      return report(error.message, pollCleanup);
+      return showCleanup('Cleanup status unavailable', error.message, false, () => {
+        showCleanup('Checking cleanup');
+        pollCleanup(task);
+      });
     }
-    $('cleanup-status').textContent = 'Checking cleanup…';
-    setTimeout(pollCleanup, 1500);
+    if ($('cleanup-details').hidden) showCleanup('Cleanup status unavailable', error.message);
+    setTimeout(() => pollCleanup(task), 1500);
     return;
   }
-  if (restarting) return;
+  if (task !== deletion || restarting) return;
   if (result.state === 'running') {
-    $('cleanup-status').textContent = 'Deleting in background…';
-    setTimeout(pollCleanup, 600);
+    if ($('cleanup-status').textContent !== 'Cleanup in background') showCleanup('Cleanup in background');
+    setTimeout(() => pollCleanup(task), 600);
     return;
   }
-  deletion.result = result;
-  $('cleanup-status').textContent = 'Refreshing map…';
+  deletion = null;
+  updateDeleteButtons();
+  updateCollectButtons();
   if (result.state === 'finished') showReceipt(result);
-  else if (deletion.error) report(`Could not confirm deletion: ${deletion.error}`);
-  if (!pendingView) load({ keep: true });
+  else showCleanup('No cleanup receipt', task.error || 'Check the collector and the files before trying again.');
+  reloadCleanup();
+  if (!result.success) refreshCollection(true);
 }
 
 async function showReceipt(result, epoch = view.epoch) {
   if (restarting) return;
-  if (document.hidden) {
-    document.addEventListener('visibilitychange', () => showReceipt(result, epoch), { once: true });
-    return;
-  }
-  if (result.success) announce(result.message);
-  else report(result.message);
+  showCleanup(result.message, result.detail || '', result.success);
   if (!deleteKey) return;
+  if (document.hidden) await new Promise(resolve => document.addEventListener('visibilitychange', resolve, { once: true }));
   try {
     await api('ack', { ticket: result.id }, { post: true, epoch });
   } catch (error) {
@@ -1633,6 +1737,7 @@ $('delete-form').onsubmit = async event => {
   } catch (error) {
     if (task !== deletion) return;
     cancelDelete();
+    if (error.status === 409) rebind();
     report(`Cannot start deletion: ${error.message}`);
   }
 };
@@ -1659,7 +1764,7 @@ window.addEventListener('keydown', event => {
   if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
   const key = event.key;
   const target = event.target;
-  if (key === ' ' && !target.matches('input, textarea, select, [contenteditable]')) {
+  if (key === ' ' && !target.closest('#cleanup') && !target.matches('input, textarea, select, [contenteditable]')) {
     event.preventDefault();
     return;
   }
@@ -1687,6 +1792,13 @@ window.addEventListener('keydown', event => {
     event.preventDefault();
     return;
   }
+  if (!$('cleanup-info').hidden && key === 'Escape') {
+    expandCleanup(false);
+    $('cleanup-details').focus({ preventScroll: true });
+    event.preventDefault();
+    return;
+  }
+  if (target === $('cleanup-info')) return;
   if (target === $('search')) {
     if (key === 'Escape') {
       clearSearch();
@@ -1728,9 +1840,4 @@ window.addEventListener('keydown', event => {
 });
 
 $('toast').hidden = true;
-const message = sessionStorage.getItem('diskbloom-report');
-if (message) {
-  report(message);
-  $('report').addEventListener('close', () => sessionStorage.removeItem('diskbloom-report'), { once: true });
-}
 load();

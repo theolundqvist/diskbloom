@@ -1,8 +1,8 @@
 use super::{Request, Session, State};
-use crate::model::{Entry, Query};
-use crate::scan::{CheckedRoot, Stamp, display};
+use crate::model::Entry;
+use crate::scan::{CheckedRoot, Stamp};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
@@ -142,75 +142,12 @@ impl Session {
     }
 
     fn selected(&mut self, ids: Vec<u32>) -> io::Result<Vec<(Entry, Vec<u8>)>> {
-        if self.exact {
-            return self
-                .call::<Option<_>>(Request::Selected(ids))?
-                .ok_or_else(changed);
-        }
-        let entries = self.collect(ids.clone())?;
-        let returned: HashSet<_> = entries.iter().map(|entry| entry.id).collect();
-        for id in ids {
-            if !returned.contains(&id) && self.collect(vec![id])?.first().map(|e| e.id) != Some(id)
-            {
-                return Err(changed());
-            }
-        }
-        let base = display(self.root.as_os_str().as_bytes());
-        entries
-            .into_iter()
-            .map(|entry| {
-                let relative = Path::new(&entry.path)
-                    .strip_prefix(&base)
-                    .map_err(|_| changed())?;
-                let path = relative.as_os_str().as_bytes();
-                if path.contains(&b'\\') {
-                    return Err(changed());
-                }
-                let path = path.to_vec();
-                Ok((entry, path))
-            })
-            .collect()
-    }
-
-    fn legacy_id(&mut self, path: &[u8]) -> io::Result<Option<u32>> {
-        if path.is_empty() {
-            return Ok(Some(0));
-        }
-        let name = display(path);
-        if name.contains('\\') || name.as_bytes() != path {
-            return Ok(None);
-        }
-        let mut query = Query {
-            depth: 0,
-            limit: LIMIT,
-            sort: "name".into(),
-            ..Query::default()
-        };
-        for part in name.split('/') {
-            query.offset = 0;
-            loop {
-                let Some(view) = self.view(&query)? else {
-                    return Ok(None);
-                };
-                if let Some(entry) = view.items.iter().find(|entry| entry.name == part) {
-                    query.id = entry.id;
-                    break;
-                }
-                query.offset += view.items.len();
-                if query.offset >= view.total || view.items.is_empty() {
-                    return Ok(None);
-                }
-            }
-        }
-        Ok(Some(query.id))
+        self.call::<Option<_>>(Request::Selected(ids))?
+            .ok_or_else(changed)
     }
 
     pub fn resolve(&mut self, paths: Vec<Vec<u8>>) -> io::Result<Vec<Option<u32>>> {
-        if self.exact {
-            self.call(Request::Resolve(paths))
-        } else {
-            paths.iter().map(|path| self.legacy_id(path)).collect()
-        }
+        self.call(Request::Resolve(paths))
     }
 
     fn restore(&mut self, marks: Vec<Mark>) -> io::Result<(Vec<Entry>, Vec<Mark>)> {
@@ -231,7 +168,7 @@ impl Session {
                 continue;
             }
             if let Some(id) = id {
-                resolved.insert(id, mark.stamp);
+                resolved.insert(id, mark);
                 visible.push(id);
             } else if scanning {
                 pending.push(mark);
@@ -239,15 +176,23 @@ impl Session {
         }
         let mut entries = self.collect(visible)?;
         entries.retain(|entry| {
-            resolved
-                .get(&entry.id)
-                .is_some_and(|s| s.is_dir() == entry.dir)
+            let Some(mark) = resolved.remove(&entry.id) else {
+                return false;
+            };
+            if mark.stamp.is_dir() != entry.dir {
+                return false;
+            }
+            self.shown.insert(entry.id, mark.stamp);
+            true
         });
-        self.shown.extend(resolved);
+        pending.extend(resolved.into_values());
         Ok((entries, pending))
     }
 
     pub fn saved(&mut self) -> io::Result<Vec<Entry>> {
+        if matches!(self.cleanup_status()?, super::cleanup::Status::Running) {
+            return Ok(Vec::new());
+        }
         let marks = self.read_marks()?;
         self.shown.clear();
         let (entries, pending) = self.restore(marks)?;

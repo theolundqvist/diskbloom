@@ -237,6 +237,7 @@ fn handle(
         return json(request, &status);
     }
     if browser.refreshing
+        && !browser.running
         && path.starts_with("/api/")
         && browser.pending.is_none()
         && browser.checking.is_none()

@@ -1,5 +1,7 @@
 pub(crate) mod cleanup;
 mod collector;
+mod preview;
+pub(crate) use preview::Preview;
 
 use crate::model::{Entry, Query, View};
 use crate::scan::{Scan, identity};
@@ -27,10 +29,11 @@ enum Request {
     Open {
         relative: Vec<u8>,
         identity: (u64, u64),
-        #[serde(default)]
-        exact: bool,
     },
     View(Query),
+    Browse(Query),
+    Hide(Vec<u32>),
+    Settle(usize),
     Collect(Vec<u32>),
     Selected(Vec<u32>),
     Resolve(Vec<Vec<u8>>),
@@ -101,16 +104,9 @@ fn private_dir() -> io::Result<PathBuf> {
 
 fn endpoint(dir: &Path, root: &Path, id: (u64, u64)) -> PathBuf {
     let mut key = DefaultHasher::new();
-    const INDEX_PROTOCOL: &str = "0.3.0";
+    const INDEX_PROTOCOL: &str = "0.6.0";
     (INDEX_PROTOCOL, root, id).hash(&mut key);
     dir.join(format!("{:016x}.sock", key.finish()))
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum Opened {
-    Exact,
-    Legacy(bool),
 }
 
 fn rpc<T: DeserializeOwned>(input: &mut BufReader<UnixStream>, req: Request) -> io::Result<T> {
@@ -123,7 +119,6 @@ pub struct Session {
     root: PathBuf,
     identity: (u64, u64),
     relative: Vec<u8>,
-    exact: bool,
     pending: Option<Vec<collector::Mark>>,
     shown: std::collections::HashMap<u32, crate::scan::Stamp>,
 }
@@ -141,25 +136,20 @@ impl Session {
             .map_err(io::Error::other)?
             .as_os_str()
             .as_bytes();
-        let opened = rpc(
+        if !rpc::<bool>(
             &mut input,
             Request::Open {
                 relative: relative.to_vec(),
                 identity,
-                exact: true,
             },
-        )?;
-        let exact = match opened {
-            Opened::Legacy(false) => return Ok(None),
-            Opened::Legacy(true) => false,
-            Opened::Exact => true,
-        };
+        )? {
+            return Ok(None);
+        }
         Ok(Some(Self {
             input,
             root: root.to_owned(),
             identity,
             relative: relative.to_vec(),
-            exact,
             pending: None,
             shown: Default::default(),
         }))
@@ -238,7 +228,15 @@ impl Session {
     }
 
     pub fn view(&mut self, query: &Query) -> io::Result<Option<View>> {
-        let mut view: Option<View> = self.call(Request::View(query.clone()))?;
+        self.read_view(Request::Browse(query.clone()))
+    }
+
+    pub fn indexed_view(&mut self, query: &Query) -> io::Result<Option<View>> {
+        self.read_view(Request::View(query.clone()))
+    }
+
+    fn read_view(&mut self, request: Request) -> io::Result<Option<View>> {
+        let mut view: Option<View> = self.call(request)?;
         if let Some(view) = &mut view {
             (view.capacity, view.available) = self.space()?;
         }
@@ -275,6 +273,7 @@ struct Store {
     root: PathBuf,
     current: Arc<Scan>,
     next: Option<Arc<Scan>>,
+    previews: preview::Previews,
     idle: Instant,
 }
 
@@ -290,7 +289,9 @@ impl Store {
             if self.current.scope(&[], identity(&self.root)?).is_none() {
                 return Err(io::Error::other("scan root replaced; reopen Diskbloom"));
             }
-            self.next = Some(Arc::new(Scan::start(self.root.clone())?));
+            let next = Arc::new(Scan::start(self.root.clone())?);
+            self.previews.register(&next);
+            self.next = Some(next);
         }
         Ok(())
     }
@@ -314,12 +315,7 @@ fn reply<T: Serialize>(stream: &mut UnixStream, result: io::Result<T>) -> io::Re
 
 fn serve(stream: UnixStream, shared: &Mutex<Store>) -> io::Result<()> {
     let mut input = BufReader::new(stream);
-    let Request::Open {
-        relative,
-        identity,
-        exact,
-    } = receive(&mut input)?
-    else {
+    let Request::Open { relative, identity } = receive(&mut input)? else {
         return Err(io::Error::other("missing index scope"));
     };
     let mut scan = {
@@ -330,14 +326,8 @@ fn serve(stream: UnixStream, shared: &Mutex<Store>) -> io::Result<()> {
     let Some(mut scope) = scan.scope(&relative, identity) else {
         return reply(input.get_mut(), Ok(false));
     };
-    reply(
-        input.get_mut(),
-        Ok(if exact {
-            Opened::Exact
-        } else {
-            Opened::Legacy(true)
-        }),
-    )?;
+    reply(input.get_mut(), Ok(true))?;
+    let mut handoff = None;
     loop {
         let req = receive(&mut input)?;
         let out = input.get_mut();
@@ -347,7 +337,37 @@ fn serve(stream: UnixStream, shared: &Mutex<Store>) -> io::Result<()> {
                 let view = scan.scoped_view(scope, &mut q);
                 reply(out, Ok(view))?;
             }
-            Request::Collect(mut ids) => reply(out, Ok(scan.scoped_collect(scope, &mut ids)))?,
+            Request::Browse(mut q) => reply(out, Ok(scan.visible().scoped_view(scope, &mut q)))?,
+            Request::Hide(ids) => {
+                if handoff.is_some() || ids.is_empty() || ids.len() > 500 || ids.contains(&0) {
+                    return reply::<()>(out, Err(io::Error::other("Invalid cleanup selection")));
+                }
+                let Some(entries) = scan.selected(scope, ids) else {
+                    return reply::<()>(out, Err(io::Error::other("Unknown cleanup selection")));
+                };
+                let base = Path::new(std::ffi::OsStr::from_bytes(&relative));
+                let paths = entries
+                    .into_iter()
+                    .map(|(_, path)| {
+                        base.join(std::ffi::OsStr::from_bytes(&path))
+                            .as_os_str()
+                            .as_bytes()
+                            .to_vec()
+                    })
+                    .collect();
+                handoff = Some(preview::Handoff::begin(shared, paths));
+                reply(out, Ok(()))?;
+            }
+            Request::Settle(removed) => {
+                let Some(job) = handoff.take() else {
+                    return reply::<()>(out, Err(io::Error::other("No active cleanup")));
+                };
+                job.finish(removed);
+                reply(out, Ok(()))?;
+            }
+            Request::Collect(mut ids) => {
+                reply(out, Ok(scan.visible().scoped_collect(scope, &mut ids)))?
+            }
             Request::Selected(ids) => reply(out, Ok(scan.selected(scope, ids)))?,
             Request::Resolve(paths) => reply(out, Ok(scan.resolve(scope, &paths)))?,
             Request::Status | Request::Refresh | Request::Latest => {
@@ -378,10 +398,14 @@ pub fn worker(root: PathBuf, listener: UnixListener) -> io::Result<()> {
         .as_pathname()
         .ok_or_else(|| io::Error::other("missing index socket"))?
         .to_owned();
+    let current = Arc::new(Scan::start(root.clone())?);
+    let mut previews = preview::Previews::default();
+    previews.register(&current);
     let store = Arc::new(Mutex::new(Store {
-        current: Arc::new(Scan::start(root.clone())?),
+        current,
         root,
         next: None,
+        previews,
         idle: Instant::now(),
     }));
     let mut fd = libc::pollfd {

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 pub struct Scan {
     shared: Arc<Shared>,
     cache: Mutex<query::Cache>,
+    pub(crate) preview: Mutex<crate::session::Preview>,
     started: Instant,
     started_at: u64,
     mount: os::Mount,
@@ -99,12 +100,35 @@ impl Scan {
         Ok(Self {
             shared,
             cache: Mutex::default(),
+            preview: Mutex::default(),
             started,
             started_at,
             mount,
             capacity,
             available,
         })
+    }
+
+    pub(crate) fn without<'a>(&self, paths: impl Iterator<Item = &'a [u8]>) -> Self {
+        let mut index = self.shared.index.read().unwrap().clone();
+        for path in paths {
+            if let Some(id) = index.lookup(0, path) {
+                index.detach(id);
+            }
+        }
+        Self {
+            shared: Arc::new(Shared {
+                index: RwLock::new(index),
+                cancelled: AtomicBool::new(false),
+            }),
+            cache: Mutex::default(),
+            preview: Mutex::default(),
+            started: self.started,
+            started_at: self.started_at,
+            mount: self.mount,
+            capacity: self.capacity,
+            available: self.available,
+        }
     }
 
     pub fn complete(&self) -> bool {
@@ -161,15 +185,19 @@ impl Scan {
     }
 
     pub fn scoped_view(&self, scope: u32, q: &mut Query) -> Option<View> {
-        if scope == 0 {
-            return self.view(q);
-        }
-        if q.id == 0 {
-            q.id = scope;
-        } else if !self.shared.index.read().unwrap().under(q.id, scope) {
-            return None;
+        {
+            let index = self.shared.index.read().unwrap();
+            if q.id == 0 {
+                q.id = scope;
+            } else if !index.under(q.id, scope) {
+                return None;
+            }
+            q.id = index.visible_parent(q.id, scope);
         }
         let mut view = self.view(q)?;
+        if scope == 0 {
+            return Some(view);
+        }
         if let Some(i) = view.ancestors.iter().position(|e| e.id == scope) {
             view.ancestors.drain(..i);
         } else {
@@ -253,7 +281,7 @@ impl Scan {
         let mut seen = HashSet::with_capacity(selected.len());
         let mut result = Vec::new();
         'items: for &id in ids {
-            if id >= index.len || !seen.insert(id) {
+            if id >= index.len || !seen.insert(id) || index.visible_parent(id, 0) != id {
                 continue;
             }
             let mut parent = id;
@@ -286,6 +314,7 @@ struct Index {
     folders: Vec<Arc<Vec<Folder>>>,
     len: u32,
     folder_count: u32,
+    detached: Arc<HashSet<u32>>,
     elapsed: Option<Duration>,
 }
 
@@ -333,6 +362,23 @@ impl Folder {
         self.children += range.end - range.start;
     }
 
+    fn detach(&mut self, id: u32) {
+        let ranges = std::iter::once(self.first.clone())
+            .chain(self.more.iter().flat_map(|ranges| ranges.iter().cloned()));
+        let mut kept = Self::default();
+        for range in ranges {
+            if range.contains(&id) {
+                kept.append(range.start..id);
+                kept.append(id + 1..range.end);
+            } else {
+                kept.append(range);
+            }
+        }
+        self.first = kept.first;
+        self.more = kept.more;
+        self.children = kept.children;
+    }
+
     fn children(&self) -> impl Iterator<Item = u32> + '_ {
         self.first.clone().chain(
             self.more
@@ -343,6 +389,41 @@ impl Folder {
 }
 
 impl Index {
+    fn visible_parent(&self, mut id: u32, scope: u32) -> u32 {
+        if !self.detached.is_empty() {
+            let mut cursor = id;
+            while cursor != scope {
+                let parent = self.node(cursor).parent;
+                if self.detached.contains(&cursor) {
+                    id = parent;
+                }
+                cursor = parent;
+            }
+        }
+        id
+    }
+
+    fn detach(&mut self, id: u32) {
+        let mut parent = self.node(id).parent;
+        let bytes = self.bytes(id);
+        let (files, dirs, errors) = self
+            .folder(id)
+            .map_or((1, 0, 0), |f| (f.files, f.dirs + 1, f.errors));
+        Arc::make_mut(&mut self.detached).insert(id);
+        self.folder_mut(parent).detach(id);
+        loop {
+            let folder = self.folder_mut(parent);
+            folder.bytes -= bytes;
+            folder.files -= files;
+            folder.dirs -= dirs;
+            folder.errors -= errors;
+            if parent == 0 {
+                break;
+            }
+            parent = self.node(parent).parent;
+        }
+    }
+
     fn lookup(&self, mut id: u32, relative: &[u8]) -> Option<u32> {
         if !relative.is_empty() {
             for name in relative.split(|c| *c == b'/') {

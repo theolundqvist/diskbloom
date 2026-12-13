@@ -11,7 +11,6 @@ pub(super) enum Phase {
     Drain,
     Cancel,
     Done,
-    Receipt,
 }
 
 #[derive(Default, Copy, Clone, PartialEq)]
@@ -30,7 +29,6 @@ pub(super) struct Motion {
     pub start: Instant,
     pub next: Instant,
     pub amount: u64,
-    pub receipt: String,
     reduced: bool,
 }
 
@@ -42,7 +40,6 @@ impl Motion {
             start: now,
             next: now,
             amount: 0,
-            receipt: String::new(),
             reduced: std::env::var_os("DISKBLOOM_REDUCE_MOTION").is_some(),
         }
     }
@@ -64,7 +61,7 @@ impl Motion {
                     Phase::Drain => COUNTDOWN.as_secs_f32(),
                     Phase::Cancel => 1.0,
                     Phase::Done => 0.95,
-                    Phase::Still | Phase::Receipt => 0.0,
+                    Phase::Still => 0.0,
                 }
     }
     pub fn wave(&self) -> Wave {

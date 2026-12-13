@@ -1,4 +1,4 @@
-use super::{Session, State, private_dir, receive, reply, send};
+use super::{Request, Session, State, private_dir, receive, reply, send};
 use crate::cleanup::{self, COUNTDOWN, Review, nonce};
 use crate::model::Entry;
 use crate::scan::Stamp;
@@ -137,6 +137,8 @@ pub(crate) struct Receipt {
     pub id: String,
     pub success: bool,
     pub message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
 }
 
 #[derive(Serialize)]
@@ -323,26 +325,44 @@ pub(crate) fn worker(
     let mut receipt = Receipt {
         id: nonce()?,
         success: false,
-        message: "Cleanup interrupted. Check the files before trying again.".into(),
+        message: "Cleanup interrupted · check the selection".into(),
+        detail: "Some files may already be gone. Review the remaining paths before deleting again."
+            .into(),
     };
     record(&mut file, &receipt)?;
+    if let Err(e) = scan.call::<()>(Request::Hide(plan.ids.clone())) {
+        file.set_len(0)?;
+        return reply::<()>(input.get_mut(), Err(e));
+    }
     // Only the explicit Start message commits the job; the UI may exit after this point.
     let _ = reply(input.get_mut(), Ok(()));
     drop(input);
+    let outcome = plan.execute(&mut scan);
+    let retired = outcome.as_ref().map_or(0, |result| result.retired);
     let mut renewal = None;
-    match plan.execute(&mut scan) {
+    let settled = scan.call::<()>(Request::Settle(retired));
+    let refresh = match outcome {
         Ok(outcome) => {
             receipt.success = outcome.success;
             receipt.message = outcome.message;
-            match scan.rebuild() {
-                Ok(pending) => renewal = pending,
-                Err(e) => {
-                    receipt.success = false;
-                    receipt.message.push_str(&format!(" · Refresh failed: {e}"));
-                }
-            }
+            receipt.detail = outcome.detail;
+            settled.and_then(|()| scan.rebuild())
         }
-        Err(e) => receipt.message = format!("Delete failed: {e}"),
+        Err(error) => {
+            receipt.message = "Nothing deleted · review changes".into();
+            receipt.detail = cleanup::reason(&error);
+            settled.map(|()| None)
+        }
+    };
+    match refresh {
+        Ok(pending) => renewal = pending,
+        Err(e) => {
+            receipt.success = false;
+            receipt.message.push_str(" · Map out of date");
+            receipt
+                .detail
+                .push_str(&format!("\nCould not refresh the map: {e}"));
+        }
     }
     record(&mut file, &receipt)?;
     drop(file);

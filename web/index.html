@@ -41,7 +41,7 @@
     <button id="status" title="Scan details"><span id="indicator" class="spinner"></span><span id="progress">Connecting…</span><span id="warnings" hidden></span></button>
     <button class="icon-button" id="help" title="How to use Diskbloom (?)" aria-label="Help and shortcuts"><svg class="icon"><use href="#i-help"/></svg></button>
   </header>
-  <div id="connection" role="alert" hidden><svg class="icon"><use href="#i-alert"/></svg><span id="problem"></span><button id="retry">Retry</button></div>
+  <div id="connection" role="alert" hidden><svg class="icon"><use href="#i-alert"/></svg><span id="problem" tabindex="0"></span><button id="retry">Retry</button></div>
 
   <main>
     <section class="map" aria-label="Folder map">
@@ -102,7 +102,13 @@
         <button id="next" class="icon-button" title="Next page" aria-label="Next page"><svg class="icon"><use href="#i-right"/></svg></button>
       </div>
       <div id="shelf">
-        <div id="cleanup" role="status" hidden><span class="spinner" aria-hidden="true"></span><span id="cleanup-status"></span></div>
+        <div id="cleanup" hidden>
+          <span id="cleanup-status" class="truncate" role="status"></span>
+          <button id="cleanup-details" aria-controls="cleanup-info" aria-expanded="false" hidden>Details</button>
+          <button id="cleanup-retry" hidden>Retry</button>
+          <button id="cleanup-dismiss" class="icon-button" aria-label="Dismiss cleanup result" hidden><svg class="icon"><use href="#i-close"/></svg></button>
+          <div id="cleanup-info" class="path" tabindex="0" role="region" aria-label="Cleanup details" hidden></div>
+        </div>
         <button id="range-status" aria-live="polite" aria-keyshortcuts="Backspace" hidden></button>
         <button id="review" title="Review collector (C)" aria-keyshortcuts="C" disabled>
           <strong>Collector</strong><span class="review-label"><kbd>C</kbd> Review</span>
@@ -175,7 +181,7 @@
 
   <dialog id="report" aria-labelledby="report-title">
     <div class="dialog-head"><h2 id="report-title">Diskbloom</h2><button class="icon-button close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></div>
-    <div class="dialog-body"><p id="report-message"></p></div>
+    <div class="dialog-body" tabindex="0"><p id="report-message"></p></div>
     <div class="dialog-actions" id="report-actions" hidden><button class="action primary" id="report-retry">Retry</button></div>
   </dialog>
 

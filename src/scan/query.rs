@@ -82,7 +82,7 @@ impl Listing {
         if self.examined < end {
             if term.is_empty() {
                 self.ids.extend(dir.children().skip(self.examined as usize));
-            } else if q.id == 0 {
+            } else if q.id == 0 && index.detached.is_empty() {
                 self.ids.extend(
                     (self.examined.max(1)..end).filter(|&id| matcher.matches(index.name(id))),
                 );
