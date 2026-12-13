@@ -79,7 +79,7 @@
       <div class="inspector" id="inspector" hidden>
         <div class="detail-heading">
           <button id="inspect" title="View details (I)"><span id="detail-name" class="truncate"></span><svg class="icon info"><use href="#i-info"/></svg></button>
-          <button id="copy" class="icon-button" title="Copy path" aria-label="Copy path"><svg class="icon"><use href="#i-copy"/></svg></button>
+          <button id="copy" class="icon-button" title="Copy path (y)" aria-label="Copy path" aria-keyshortcuts="Y"><svg class="icon"><use href="#i-copy"/></svg></button>
           <button id="collect" class="action collect"><svg class="icon"><use href="#i-plus"/></svg><span>Collect</span></button>
         </div>
         <div class="metric"><strong id="detail-size"></strong><span id="share" class="truncate"></span></div>
@@ -95,7 +95,7 @@
         </div>
       </div>
       <div id="items" role="list" aria-labelledby="heading"></div>
-      <div id="empty" hidden></div>
+      <div id="empty" role="status" hidden></div>
       <div id="pages" hidden>
         <button id="previous" class="icon-button" title="Previous page" aria-label="Previous page"><svg class="icon"><use href="#i-left"/></svg></button>
         <span id="range"></span>
@@ -127,7 +127,7 @@
     </button>
     <div class="search-box" role="search">
       <kbd>/</kbd>
-      <input id="search" type="search" placeholder="Find in folder" aria-label="Search files and folders in this folder" maxlength="512" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search">
+      <input id="search" type="search" placeholder="Find in folder" aria-label="Search files and folders in this folder" aria-keyshortcuts="/" maxlength="512" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search">
       <button id="clear-search" class="icon-button" aria-label="Clear search" title="Clear search (Esc)"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
   </footer>
@@ -148,6 +148,7 @@
     <div class="dialog-actions">
       <button id="copy-item" class="action"><svg class="icon"><use href="#i-copy"/></svg>Copy path</button>
       <button id="collect-item" class="action collect"><svg class="icon"><use href="#i-plus"/></svg><span>Collect</span></button>
+      <button id="reveal-item" class="action" aria-keyshortcuts="O" hidden></button>
       <button id="open-item" class="action primary"></button>
     </div>
   </dialog>
@@ -160,7 +161,7 @@
     <p class="note" id="delete-hint" hidden>To change the collector or delete files, open the full URL printed by Diskbloom.</p>
     <div class="dialog-actions">
       <button class="action" id="clear" aria-keyshortcuts="X"><kbd>X</kbd> Clear list</button>
-      <button class="action" id="copy-all"><svg class="icon"><use href="#i-copy"/></svg>Copy paths</button>
+      <button class="action" id="copy-all" aria-keyshortcuts="Shift+Y"><svg class="icon"><use href="#i-copy"/></svg>Copy paths</button>
       <button class="action" id="retry-save" hidden>Retry save</button>
       <button class="action danger" id="delete-list" aria-keyshortcuts="D" disabled><kbd>D</kbd> Delete</button>
     </div>
@@ -196,8 +197,12 @@
     <div class="dialog-body">
       <p>The inner ring shows this folder’s contents by size. Each outer ring goes one level deeper. Gaps can be files ending a branch, small entries or space allocated to the folder itself.</p>
       <p>Hover to inspect. Click a folder to zoom in, or the center to go up. Right-click a segment or row for details. Shift-click to collect it for review.</p>
+      <p>An age filter maps only matches, grouping whole folders when all their contents are old enough. Search to narrow by name. <kbd>Esc</kbd> clears the name first, then the age filter.</p>
       <dl class="keys">
         <dt>Move</dt><dd><kbd>↑</kbd> <kbd>↓</kbd> or <kbd>k</kbd> <kbd>j</kbd></dd>
+        <dt>First / last result</dt><dd><kbd>gg</kbd> <kbd>G</kbd></dd>
+        <dt>Half a screen down / up</dt><dd><kbd>Ctrl+D</kbd> <kbd>Ctrl+U</kbd></dd>
+        <dt>Previous / next page</dt><dd><kbd>PageUp</kbd> <kbd>PageDown</kbd></dd>
         <dt>Select a range</dt><dd><kbd>v</kbd> then move, or <kbd>Shift</kbd> + <kbd>↑</kbd> <kbd>↓</kbd></dd>
         <dt>Cancel selection</dt><dd><kbd>Esc</kbd> or <kbd>v</kbd></dd>
         <dt>Open</dt><dd><kbd>Enter</kbd> or <kbd>→</kbd></dd>
@@ -206,6 +211,9 @@
         <dt>Fewer / more rings</dt><dd><kbd>−</kbd> <kbd>+</kbd></dd>
         <dt>Search this folder</dt><dd><kbd>/</kbd></dd>
         <dt>Item details</dt><dd><kbd>I</kbd></dd>
+        <dt>Show parent in Diskbloom</dt><dd><kbd>p</kbd></dd>
+        <dt id="manager-key"></dt><dd><kbd>o</kbd></dd>
+        <dt>Copy path / collector paths</dt><dd><kbd>y</kbd> <kbd>Y</kbd></dd>
         <dt>Collect · remove in review</dt><dd><kbd>Backspace</kbd></dd>
         <dt>Review collector</dt><dd><kbd>C</kbd></dd>
         <dt>Clear list in review · keep files</dt><dd><kbd>X</kbd></dd>

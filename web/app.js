@@ -38,6 +38,8 @@ const longDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeS
 const limit = 150;
 const maxSelection = 500;
 let query = { id: 0, depth: 4, sort: 'size', offset: 0, search: '', limit };
+const initialDays = new URLSearchParams(location.search).get('older_than');
+if (/^\d+$/.test(initialDays) && Number(initialDays) > 0 && Number(initialDays) <= 0xffffffff) query.older_than = Number(initialDays);
 let view, renderedQuery, selected, activeRow, range, pendingView, pollTimer, searchTimer, toastTimer;
 let rows = new Map();
 
@@ -90,6 +92,22 @@ function relative(entry) {
   return entry.path.slice(view.current.path === '/' ? 1 : view.current.path.length + 1);
 }
 
+function filtered(data = view) {
+  return data.matched_bytes != null;
+}
+
+function ageLabel() {
+  return `Older than ${query.older_than}d`;
+}
+
+function mapBytes(data = view) {
+  return data.matched_bytes ?? data.current.bytes;
+}
+
+function mapName() {
+  return filtered() ? 'matches' : view.current.name;
+}
+
 function announce(message) {
   const toast = $('toast');
   toast.textContent = message;
@@ -132,8 +150,7 @@ async function api(route, args, { signal, post, revision, clear, epoch = view?.e
   return response.json();
 }
 
-// A wedge uses the current folder's byte scale at every depth. Its children
-// may occupy less than its full span: omitted entries are not free space.
+// Omitted entries are not free space: all rings use the same byte scale.
 const map = (() => {
   const canvas = $('chart');
   const tip = $('hover');
@@ -149,7 +166,8 @@ const map = (() => {
 
   function layout(data) {
     const arcs = new Map(), branches = new Map();
-    const scale = data.current.bytes ? turn / data.current.bytes : 0;
+    const bytes = mapBytes(data);
+    const scale = bytes ? turn / bytes : 0;
     let levels = 0;
     function ring(entries, parent, depth, start, end) {
       for (let i = 0; i < entries.length && start < end; i++) {
@@ -169,7 +187,7 @@ const map = (() => {
           lit: rgb(colors[index], [239, 242, 250], .23),
         };
         arcs.set(item.id, arc);
-        if (!parent) branches.set(item.name, arc);
+        if (!parent && !filtered(data)) branches.set(item.name, arc);
         levels = Math.max(levels, depth + 1);
         if (item.children.length) ring(item.children, arc, depth + 1, start, arc.end);
         start = arc.end;
@@ -283,10 +301,11 @@ const map = (() => {
     const ids = new Set(wave.entries.map(entry => entry.id));
     const coversView = set => set.has(scene.id) || view.ancestors.some(entry => set.has(entry.id));
     const all = coversView(ids) && !(wave.excluded && coversView(wave.excluded));
+    const parents = filtered() && new Set(wave.entries.filter(entry => entry.dir).map(entry => entry.path));
     wave.inner = radius;
     wave.outer = 0;
     for (const arc of scene.arcs.values()) {
-      arc.marked = (arc.parent ? arc.parent.marked : all) || ids.has(arc.item.id);
+      arc.marked = (arc.parent ? arc.parent.marked : all || (parents && contains(arc.item, parents))) || ids.has(arc.item.id);
       if (wave.excluded?.has(arc.item.id)) arc.marked = false;
       if (arc.marked) {
         wave.inner = Math.min(wave.inner, arc.inner);
@@ -297,6 +316,14 @@ const map = (() => {
   }
 
   function planRelease(all) {
+    if (filtered()) {
+      // Only the refreshed index knows the matched bytes inside a removed mixed folder.
+      for (const arc of scene.arcs.values()) {
+        arc.toStart = arc.start;
+        arc.toEnd = arc.end;
+      }
+      return;
+    }
     // A collected descendant can be below the last visible ring.
     const losses = new Map();
     const prefix = view.current.path === '/' ? '/' : `${view.current.path}/`;
@@ -512,7 +539,7 @@ const map = (() => {
   function branch(item) {
     if (!scene || !item || item.id === scene.id) return;
     const exact = scene.arcs.get(item.id);
-    if (exact) return exact;
+    if (exact || filtered()) return exact;
     const path = relative(item);
     const slash = path.indexOf('/');
     if (slash !== -1) return scene.branches.get(path.slice(0, slash));
@@ -557,11 +584,11 @@ const map = (() => {
     if (entry !== hovered) {
       hovered = entry;
       const arc = scene.arcs.get(entry.id);
-      const parent = arc.parent?.item || view.current;
+      const parent = arc.parent?.item;
       canvas.style.cursor = 'pointer';
       tip.style.setProperty('--accent', palette[arc.index]);
       $('hover-name').textContent = entry.name;
-      $('hover-stats').textContent = `${size(entry.bytes)} · ${percent(entry.bytes, parent.bytes)} of ${parent.name}`;
+      $('hover-stats').textContent = `${size(entry.bytes)} · ${percent(entry.bytes, parent?.bytes ?? mapBytes())} of ${parent?.name ?? mapName()}`;
       tip.hidden = false;
       tipWidth = tip.offsetWidth;
       tipHeight = tip.offsetHeight;
@@ -612,8 +639,8 @@ function renderFolder() {
   $('loading').hidden = true;
   $('plot').classList.add('ready');
   $('hub').hidden = false;
-  $('hub-name').textContent = current.name;
-  $('hub-size').textContent = size(current.bytes);
+  $('hub-name').textContent = filtered() ? 'Matches' : current.name;
+  $('hub-size').textContent = size(mapBytes());
   $('hub').title = ancestors.length ? `Up to ${ancestors.at(-1).name}` : `Scan details for ${current.path}`;
   $('hub-up').querySelector('span').textContent = ancestors.length ? '↑ Up' : 'Home';
   $('up').disabled = !ancestors.length;
@@ -659,12 +686,12 @@ function renderInspector(entry, arc) {
   $('inspector').hidden = false;
   $('inspector').style.setProperty('--accent', color);
   $('inspect').title = `${entry.path} · View details (I)`;
-  $('detail-name').textContent = entry.id !== root.id ?
-    `${root.name} / ${relative(entry).split('/').join(' / ')}` : entry.name;
+  if (entry.id === root.id) $('detail-name').textContent = entry.name;
+  else $('detail-name').replaceChildren(el('span', 'current-folder', `${root.name} / `), relative(entry).split('/').join(' / '));
   const [amount, unit] = size(entry.bytes).split(' ');
   $('detail-size').replaceChildren(amount, ' ', el('small', '', unit));
   $('detail-size').title = count(entry.bytes, 'byte');
-  $('share').replaceChildren(el('strong', '', percent(entry.bytes, root.bytes)), ` of ${root.name}`);
+  $('share').replaceChildren(el('strong', '', percent(entry.bytes, mapBytes())), ` of ${mapName()}`);
   $('share').title = $('share').textContent;
   const meta = $('metadata');
   meta.replaceChildren();
@@ -686,7 +713,7 @@ function renderInspector(entry, arc) {
   caption.style.setProperty('--accent', color);
   if (map.empty()) {
     caption.textContent = view.scanning ? 'Scanning this folder…' : root.errors ? 'Some items could not be read' :
-      !root.files && !root.dirs ? 'This folder is empty' : root.bytes ? 'Small items are shown in the list' : 'No allocated space to map';
+      !root.files && !root.dirs ? 'This folder is empty' : mapBytes() ? 'Small items are shown in the list' : 'No allocated space to map';
     return;
   }
   const button = el('button');
@@ -706,6 +733,12 @@ function renderInspector(entry, arc) {
 function select(entry, emphasize = true) {
   const arc = map.branch(entry);
   map.highlight(emphasize ? arc : null);
+  if (!entry) {
+    selected = null;
+    $('inspector').hidden = true;
+    $('caption').textContent = filtered() ? 'No matches' : '';
+    return;
+  }
   if (selected === entry) return;
   selected = entry;
   const nextRow = rows.get(entry.id) || rows.get(arc?.top.id);
@@ -731,9 +764,12 @@ function renderList() {
   const { current, total, items } = view;
   const { offset, search } = query;
   const sort = query.sort.replace('-', '');
+  const searching = search || filtered();
   const matches = `${number.format(total)} ${total === 1 ? 'match' : 'matches'}`;
-  $('heading').textContent = search ? `${matches} in ${current.name}` : `Contents of ${current.name}`;
-  $('heading').title = search ? `${matches} for “${search}” in ${current.path}` : current.path;
+  const prefix = filtered() ? `${ageLabel()} · ` : '';
+  if (searching) $('heading').replaceChildren(prefix + matches, el('span', 'current-folder', ` in ${current.name}`));
+  else $('heading').textContent = `Contents of ${current.name}`;
+  $('heading').title = searching ? `${prefix}${matches}${search ? ` for “${search}”` : ''} in ${current.path}` : current.path;
   const list = $('items');
   list.className = sort;
   const fragment = document.createDocumentFragment();
@@ -747,17 +783,18 @@ function renderList() {
     row.style.setProperty('--accent', accent(item));
     const button = row.querySelector('.entry');
     button.title = `${item.path}\n${count(item.bytes, 'byte')}`;
-    button.setAttribute('aria-label', `${item.dir ? 'Open folder' : 'Inspect file'} ${item.name}, ${size(item.bytes)}, ${percent(item.bytes, current.bytes)}`);
+    const share = percent(item.bytes, mapBytes());
+    button.setAttribute('aria-label', `${item.dir ? 'Open folder' : 'Inspect file'} ${searching ? relative(item) : item.name}, ${size(item.bytes)}, ${share} of ${mapName()}`);
     if (!item.dir) setIcon(button, 'file');
     button.querySelector('.name').textContent = item.name + (item.dir ? '/' : '');
-    if (search) {
+    if (searching) {
       const parent = relative(item).split('/').slice(0, -1);
       button.querySelector('.label').append(el('small', 'truncate', [current.name, ...parent].join(' / ')));
     }
     button.querySelector('.bar span').style.width = `${maxBytes ? 100 * item.bytes / maxBytes : 0}%`;
     button.querySelector('.bytes').textContent = size(item.bytes);
     button.querySelector('.stat').textContent = sort === 'files' ? (item.dir ? number.format(item.files) : '—') :
-      sort === 'modified' ? date(item) : percent(item.bytes, current.bytes);
+      sort === 'modified' ? date(item) : share;
     updateCollectButton(row.querySelector('.collect'), item);
     fragment.append(row);
   }
@@ -765,11 +802,11 @@ function renderList() {
   $('empty').hidden = !!items.length;
   if (!items.length && total) $('empty').replaceChildren();
   else if (!items.length) {
-    const message = search ? 'No matching files or folders' : view.scanning ? 'Scanning…' :
+    const message = searching ? 'No matching files or folders' : view.scanning ? 'Scanning…' :
       current.errors ? 'Could not read all contents' : 'This folder is empty';
-    $('empty').replaceChildren(icon(search ? 'find' : 'folder'), el('span', '', message));
-    if (search) {
-      const clear = el('button', '', 'Clear search');
+    $('empty').replaceChildren(icon(searching ? 'find' : 'folder'), el('span', '', message));
+    if (searching) {
+      const clear = el('button', '', search ? 'Clear search' : 'Clear filter');
       clear.onclick = clearSearch;
       $('empty').append(clear);
     }
@@ -792,7 +829,7 @@ function renderDisk() {
   $('disk').title = capacity ? `${size(used)} used of ${size(capacity)} · View scan details` : 'View scan details';
   const bar = $('capacity-bar');
   bar.replaceChildren();
-  if (view.current.id === 0) rootBreakdown = view.chart.map(item => item.bytes);
+  if (!filtered() && view.current.id === 0) rootBreakdown = view.chart.map(item => item.bytes);
   let remaining = used;
   function portion(bytes, color) {
     const n = Math.min(remaining, bytes);
@@ -823,6 +860,15 @@ function renderDisk() {
 
 function syncControls() {
   $('search').value = query.search;
+  const hasAge = query.older_than != null;
+  if (!renderedQuery || query.older_than !== renderedQuery.older_than) {
+    $('heading').textContent = hasAge ? ageLabel() : 'Contents';
+    $('heading').title = $('heading').textContent;
+  }
+  const clear = hasAge && !query.search ? 'Clear filter' : 'Clear search';
+  $('clear-search').classList.toggle('has-filter', hasAge);
+  $('clear-search').setAttribute('aria-label', clear);
+  $('clear-search').title = `${clear} (Esc)`;
   $('depth').value = query.depth;
   $('ring-label').textContent = count(query.depth, 'ring');
   $('sort').value = query.sort.replace('-', '');
@@ -888,6 +934,21 @@ function connectionError(message, retry) {
   $('retry').onclick = retry;
 }
 
+async function fillSkippedPages(request, data, signal) {
+  const selection = range;
+  const anchor = selection.anchor - selection.anchor % limit;
+  const start = Math.min(anchor, request.offset) + limit;
+  const end = Math.max(anchor, request.offset);
+  if (end - start >= maxSelection) return;
+  for (let offset = start; offset < end; offset += limit) {
+    if (selection.pages.has(offset)) continue;
+    const page = await api('view', { ...request, offset, depth: 1 }, { signal, epoch: data.epoch });
+    if (signal.aborted || range !== selection) return;
+    if (page.scanning !== data.scanning || page.scanned !== data.scanned || page.total !== data.total || page.items.length !== limit) return cancelRange();
+    selection.pages.set(offset, page.items);
+  }
+}
+
 async function load(options = {}) {
   stopLoading();
   if (!options.poll && !options.rangePage && !range?.review) cancelRange();
@@ -908,8 +969,12 @@ async function load(options = {}) {
       epoch = current.epoch;
     }
     if (!view) cleanup = await api('cleanup', {}, { signal });
-    data = await api('view', request, { signal, epoch });
+    data = await api('view', options.reveal ? { ...request, focus: options.reveal } : request, { signal, epoch });
+    if (options.reveal) request = { ...request, offset: data.offset };
     if (signal.aborted || restarting) return;
+    if (options.rangePage && range && !range.review && view.epoch === data.epoch) {
+      await fillSkippedPages(request, data, signal);
+    }
     if (!view || view.epoch !== data.epoch) {
       collectionRead?.abort();
       saved = cleanup?.state === 'running' || cleanupBusy() ? [] : await api('saved', {}, { signal, epoch: data.epoch });
@@ -928,8 +993,9 @@ async function load(options = {}) {
   if (signal.aborted || restarting) return;
   const redirected = request.id !== data.current.id || (destination.path && destination.path !== data.current.path);
   if (redirected) request = { ...request, id: data.current.id };
-  if (options.reveal && !redirected && !query.search && !data.items.some(item => item.path === options.selection)) {
-    query = { ...query, search: options.reveal };
+  if (options.reveal && !redirected && filtered(data) && !data.items.some(item => item.path === options.selection)) {
+    query = { ...request, offset: 0 };
+    delete query.older_than;
     return load(options);
   }
   if (request.offset && (redirected || request.offset >= data.total)) {
@@ -941,11 +1007,13 @@ async function load(options = {}) {
   const sameEpoch = previous?.epoch === data.epoch;
   const sameFolder = previous?.current.path === data.current.path;
   const projected = projectionChanged;
+  const filterChanged = sameFolder && (renderedQuery.older_than !== request.older_than ||
+    (filtered(data) && renderedQuery.search !== request.search));
   const keep = options.keep && sameFolder;
   if (range && (!sameEpoch || !sameFolder)) cancelRange();
   if (range && !range.review) {
     const page = range.pages.get(request.offset);
-    if ((!page || range.pages.size > 1) && (previous.scanned !== data.scanned || previous.total !== data.total) ||
+    if ((!page || range.pages.size > 1) && (previous.scanning !== data.scanning || previous.scanned !== data.scanned || previous.total !== data.total) ||
         page?.some((entry, i) => entry.id !== data.items[i]?.id)) cancelRange();
     else if (request.offset < range.anchor + maxSelection && request.offset + limit - 1 > range.anchor - maxSelection) {
       range.pages.set(request.offset, data.items);
@@ -955,7 +1023,7 @@ async function load(options = {}) {
   const oldFocus = $('items').contains(document.activeElement);
   const top = keep ? $('items').scrollTop : options.top || 0;
   const path = keep ? selected?.path : options.selection;
-  const index = keep && activeRow ? Number(activeRow.dataset.index) : 0;
+  const index = keep && activeRow ? Number(activeRow.dataset.index) : options.index ?? 0;
   if (previous && !sameEpoch) {
     cancelDelete();
     clearPulse();
@@ -970,27 +1038,29 @@ async function load(options = {}) {
     showCleanup('Cleanup in background');
     setTimeout(() => pollCleanup(task), 600);
   }
-  if (!sameEpoch || !sameFolder || projected || (previous.scanning && !previous.refreshing) ||
-      (previous.refreshing && !data.refreshing) || renderedDepth !== query.depth) {
-    const navigate = options.navigate || renderedDepth !== query.depth;
+  if (!sameEpoch || !sameFolder || projected || filterChanged || previous.matched_bytes !== data.matched_bytes ||
+      (previous.scanning && !previous.refreshing) || (previous.refreshing && !data.refreshing) || renderedDepth !== query.depth) {
+    const navigate = options.navigate || filterChanged || renderedDepth !== query.depth;
     map.update(sameEpoch && !options.poll && (!projected || navigate), { newEpoch: !sameEpoch, navigate });
     renderedDepth = query.depth;
     projectionChanged = false;
   }
-  if (!sameEpoch || !sameFolder) renderFolder();
-  else $('hub-size').textContent = size(data.current.bytes);
+  if (!sameEpoch || !sameFolder || filterChanged) renderFolder();
+  else $('hub-size').textContent = size(mapBytes());
+  $('manager-key').textContent = data.manager ? `Reveal in ${data.manager}` : '';
   renderList();
   renderDisk();
   function findEntry(path) {
     return data.current.path === path ? data.current : data.items.find(entry => entry.path === path) || map.byPath(path);
   }
-  if ((!sameEpoch || projected) && $('details').open) {
+  if ((!sameEpoch || projected || filterChanged) && $('details').open) {
     const entry = findEntry(inspected.path);
     if (entry) details(entry);
     else $('details').close();
   }
-  const choice = (path && findEntry(path)) ||
-    (options.last ? data.items.at(-1) : data.items[Math.min(index, data.items.length - 1)]) || data.current;
+  const searching = query.search || filtered();
+  const choice = (path && (!searching || path !== data.current.path) && findEntry(path)) ||
+    (options.last ? data.items.at(-1) : data.items[Math.min(index, data.items.length - 1)]) || (searching ? null : data.current);
   selected = null;
   select(choice);
   $('items').scrollTop = options.last && !compact.matches ? $('items').scrollHeight : top;
@@ -1006,16 +1076,17 @@ async function load(options = {}) {
   if (data.scanning || data.refreshing) pollTimer = setTimeout(() => load({ keep: true, poll: true }), 850);
 }
 
-function search(text) {
+function search(text, clearFilter = false) {
   cancelRange();
   stopLoading();
   query = { ...query, offset: 0, search: text };
+  if (clearFilter) delete query.older_than;
   searchTimer = setTimeout(load, text ? 135 : 0);
 }
 
 function clearSearch() {
   $('search').value = '';
-  search('');
+  search('', !query.search);
 }
 
 function depth(value) {
@@ -1124,16 +1195,53 @@ function focusRow() {
   activeRow.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 
-function move(delta) {
-  const items = view.items;
-  if (!items.length || query !== renderedQuery) return;
-  const current = activeRow ? Number(activeRow.dataset.index) : -1;
-  const next = delta === Infinity ? items.length - 1 : delta === -Infinity ? 0 : current + delta;
-  if (next < 0 || next >= items.length) page(Math.sign(delta), true);
-  else {
-    select(items[next]);
+function move(index, review) {
+  const total = review ? collected.length : view.total;
+  if (!total || (!review && query !== renderedQuery)) return;
+  index = Math.max(0, Math.min(index, total - 1));
+  if (review) {
+    $('collected').children[index].querySelector('.open').focus();
+    return;
+  }
+  const offset = index - index % limit;
+  if (offset !== query.offset) {
+    query = { ...query, offset };
+    load({ keyboard: true, rangePage: !!range, index: index - offset });
+  } else {
+    select(view.items[index - offset]);
     focusRow();
   }
+}
+
+let firstG;
+window.addEventListener('blur', () => { firstG = undefined; });
+window.addEventListener('pointerdown', () => { firstG = undefined; });
+function moveKey(event, row, review, gg) {
+  const key = event.key;
+  const offset = review ? 0 : query.offset;
+  const current = row ? offset + Number(row.dataset.index) : -1;
+  if (key === 'g') {
+    if (!event.repeat) {
+      if (gg) move(0, review);
+      else firstG = event.timeStamp;
+    }
+  } else if (key === 'G') move(Infinity, review);
+  else if (key === 'Home') move(offset, review);
+  else if (key === 'End') move(review ? Infinity : offset + view.items.length - 1, review);
+  else if (key === 'ArrowDown' || key === 'j') move(current + 1, review);
+  else if (key === 'ArrowUp' || key === 'k') move(current < 0 ? Infinity : current - 1, review);
+  else if (!review && key === 'PageDown') page(1, true);
+  else if (!review && key === 'PageUp') page(-1, true);
+  else if (event.ctrlKey || key === 'PageUp' || key === 'PageDown') {
+    const list = $(review ? 'collected' : 'items');
+    const sample = row || list.firstElementChild;
+    if (!sample) return true;
+    const height = !review && compact.matches ? innerHeight - $('shelf').offsetHeight : list.clientHeight;
+    const step = Math.max(1, Math.floor(height / sample.getBoundingClientRect().height / (event.ctrlKey ? 2 : 1)));
+    const down = key.toLowerCase() === 'd' || key === 'PageDown';
+    move(current < 0 ? (down ? 0 : Infinity) : current + (down ? step : -step), review);
+  } else return false;
+  return true;
 }
 
 function rowItem(event) {
@@ -1203,35 +1311,55 @@ function details(entry) {
   if (entry.errors) stats.push(['Read errors', number.format(entry.errors)]);
   properties($('properties'), stats);
   updateCollectButton($('collect-item'), entry);
+  $('reveal-item').hidden = !view.manager;
+  if (view.manager) $('reveal-item').replaceChildren(icon('open'), `Reveal in ${view.manager}`);
   $('open-item').hidden = entry.id === view.current.id;
   $('open-item').replaceChildren(entry.dir ? 'Open folder' : 'Show in folder', icon('open'));
   dialog.showModal();
 }
 
-$('open-item').onclick = async () => {
-  const entry = inspected;
-  let folder = entry;
-  if (!entry.dir) {
-    try {
-      const location = await api('view', { id: entry.id, limit: 1, depth: 1 });
-      folder = location.ancestors.at(-1);
-    } catch {
-      announce('Could not locate this file.');
-      return;
-    }
-    if (!$('details').open || inspected !== entry) return;
+async function showParent(entry) {
+  const origin = document.activeElement;
+  const epoch = view.epoch;
+  let folder;
+  try {
+    const location = await api('view', { id: entry.id, limit: 1, depth: 1 });
+    folder = location.ancestors.at(-1);
+  } catch {
+    return announce('Could not locate this item.');
   }
+  if (document.activeElement !== origin || epoch !== view.epoch) return;
+  if (!folder) return announce('Already at the scan root');
   $('details').close();
   $('collection').close();
-  if (!entry.dir && folder.id === view.current.id && !query.search && rows.has(entry.id)) {
+  if (folder.id === view.current.id && !query.search && rows.has(entry.id)) {
     select(entry);
     focusRow();
-  } else go(folder, entry.path, entry.dir ? undefined : entry.name);
+  } else go(folder, entry.path, entry.id);
+}
+
+async function reveal(entry) {
+  if (!view.manager) return announce('No desktop file manager · Press y to copy the path');
+  if (!deleteKey) return announce('Open the full URL printed by Diskbloom to reveal items.');
+  try {
+    await api('reveal', { id: entry.id }, { post: true });
+  } catch (error) {
+    announce(`Cannot reveal item: ${error.message}`);
+  }
+}
+
+$('open-item').onclick = () => {
+  if (!inspected.dir) return showParent(inspected);
+  $('details').close();
+  $('collection').close();
+  go(inspected, inspected.path);
 };
+$('reveal-item').onclick = () => reveal(inspected);
 $('copy-item').onclick = () => copyPaths([inspected]);
 $('collect-item').onclick = () => toggle(inspected);
 
 async function copyPaths(items) {
+  if (!items.length) return announce('Collector is empty');
   const text = items.map(entry => entry.path).join('\n');
   try {
     await navigator.clipboard.writeText(text);
@@ -1241,6 +1369,19 @@ async function copyPaths(items) {
     $('manual').showModal();
     $('paths').select();
   }
+}
+
+function pathKey(event, entry) {
+  const { key } = event;
+  if (key !== 'y' && key !== 'Y' && key !== 'o' && key !== 'p') return false;
+  if (!event.repeat) {
+    if (key === 'Y') copyPaths(collected);
+    else if (!entry) announce('Select an item first');
+    else if (key === 'y') copyPaths([entry]);
+    else if (key === 'o') reveal(entry);
+    else showParent(entry);
+  }
+  return true;
 }
 
 const writer = crypto.randomUUID();
@@ -1256,7 +1397,12 @@ function contains(entry, paths = folders) {
   return false;
 }
 
+function hiddenParent(entry) {
+  return entry.id === view.current.id && (filtered() || (renderedQuery.search && !view.items.length)) && !collectedIds.has(entry.id);
+}
+
 function updateCollectButton(button, entry) {
+  if (button.id === 'collect-item') button.hidden = hiddenParent(entry);
   button.disabled = cleanupBusy();
   const direct = collectedIds.has(entry.id);
   const included = !direct && contains(entry);
@@ -1272,7 +1418,7 @@ function updateCollectButton(button, entry) {
 }
 
 function toggle(entry) {
-  if (deletion) return;
+  if (deletion || !entry || hiddenParent(entry)) return;
   cancelRange();
   if (collectedIds.has(entry.id)) saveCollection(collected.filter(item => item.id !== entry.id));
   else collect([entry]);
@@ -1418,7 +1564,7 @@ function applyCollection(entries) {
 
 function updateCollectButtons() {
   for (const entry of view.items) updateCollectButton(rows.get(entry.id).querySelector('.collect'), entry);
-  updateCollectButton($('collect'), selected);
+  if (selected) updateCollectButton($('collect'), selected);
   if ($('details').open) updateCollectButton($('collect-item'), inspected);
 }
 
@@ -1604,11 +1750,12 @@ async function countdown(task) {
   closeReview();
   map.tide('release', entries);
   showCleanup('Cleanup in background');
-  const stays = entry => !collectedIds.has(entry.id) && !contains(entry);
+  const stays = entry => entry && !collectedIds.has(entry.id) && !contains(entry);
   const items = view.items.filter(stays);
   if (items.length !== view.items.length || !stays(selected)) {
     const index = Number(activeRow?.dataset.index || 0);
-    const choice = stays(selected) ? selected : items[Math.min(index, items.length - 1)] || view.current;
+    const choice = stays(selected) ? selected : items[Math.min(index, items.length - 1)] ||
+      (renderedQuery.search || filtered() ? null : view.current);
     view = { ...view, total: view.total - (view.items.length - items.length), items };
     renderList();
     selected = null;
@@ -1761,33 +1908,44 @@ for (const dialog of document.querySelectorAll('dialog')) {
 }
 
 window.addEventListener('keydown', event => {
-  if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
-  const key = event.key;
-  const target = event.target;
+  const { key, target } = event;
+  const gg = firstG !== undefined && event.timeStamp - firstG < 800;
+  firstG = undefined;
+  if (key === 'Enter' && (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.repeat) &&
+      target.closest('#delete-dialog, #delete, #delete-list, #clear')) return event.preventDefault();
+  if (event.isComposing || event.metaKey || event.altKey) return;
+  const dialog = document.querySelector('dialog[open]');
+  const review = target.closest('#collection');
+  if (event.ctrlKey) {
+    if (target === $('search') && key === 'u' && !event.shiftKey) {
+      target.value = '';
+      search('');
+      return event.preventDefault();
+    }
+    if (!view || event.shiftKey || (dialog && !review) || target === $('cleanup-info') ||
+        target.matches('input, textarea, select, [contenteditable]') || !['d', 'u'].includes(key.toLowerCase())) return;
+    moveKey(event, review ? target.closest('.chosen') : activeRow, !!review, false);
+    event.preventDefault();
+    return;
+  }
   if (key === ' ' && !target.closest('#cleanup') && !target.matches('input, textarea, select, [contenteditable]')) {
     event.preventDefault();
     return;
   }
-  if (document.querySelector('dialog[open]')) {
-    if ($('delete-dialog').open && key === 'Enter' && event.repeat) {
-      event.preventDefault();
-      return;
-    }
+  if (dialog) {
     if (target.matches('input, textarea, [contenteditable]')) return;
-    if (target.closest('#collection')) {
+    if (review) {
       const row = target.closest('.chosen');
-      if (rangeKey(event, row, true)) return event.preventDefault();
+      if (rangeKey(event, row, true) || moveKey(event, row, true, gg) ||
+          pathKey(event, row && collected[row.dataset.index])) return event.preventDefault();
       if (key.toLowerCase() === 'd' && !event.repeat) beginDelete();
       else if (key.toLowerCase() === 'x' && !event.repeat) $('clear').click();
       else if (key === 'Backspace') {
-        if (row && !event.repeat) row.querySelector('.icon-button').click();
-      } else if (key === 'ArrowDown' || key === 'j' || key === 'Home') {
-        (row && key !== 'Home' ? row.nextElementSibling : $('collected').firstElementChild)?.querySelector('.open')?.focus();
-      } else if (key === 'ArrowUp' || key === 'k' || key === 'End') {
-        (row && key !== 'End' ? row.previousElementSibling : $('collected').lastElementChild)?.querySelector('.open')?.focus();
+        if (row && !event.repeat && !event.shiftKey) row.querySelector('.icon-button').click();
       } else return;
-    } else if (key === 'Backspace') {
-      if (target.closest('#details') && !collectedIds.has(inspected.id)) toggle(inspected);
+    } else if (target.closest('#details') && pathKey(event, inspected)) return event.preventDefault();
+    else if (key === 'Backspace') {
+      if (target.closest('#details') && !event.shiftKey && !event.repeat && !collectedIds.has(inspected.id)) toggle(inspected);
     } else return;
     event.preventDefault();
     return;
@@ -1811,30 +1969,25 @@ window.addEventListener('keydown', event => {
     return;
   }
   if (target.matches('input, textarea, select, [contenteditable]')) return;
-  if (view && rangeKey(event, activeRow)) return event.preventDefault();
+  if (view && (rangeKey(event, activeRow) || moveKey(event, activeRow, false, gg) ||
+      pathKey(event, query === renderedQuery && selected))) return event.preventDefault();
   if (target.closest('button') && key === 'Enter') return;
   if (key === '/') {
     $('search').focus();
     $('search').select();
   } else if (key === '?') $('guide').showModal();
+  else if (key === 'Escape' && (query.search || query.older_than != null)) clearSearch();
   else if (!view) return;
-  else if (key === 'Escape' && query.search) clearSearch();
-  else if (key === 'ArrowDown' || key === 'j') move(1);
-  else if (key === 'ArrowUp' || key === 'k') move(-1);
-  else if (key === 'Home') move(-Infinity);
-  else if (key === 'End') move(Infinity);
-  else if (key === 'PageDown') page(1, true);
-  else if (key === 'PageUp') page(-1, true);
   else if (key === 'ArrowLeft' || key === 'Escape') goUp();
   else if (key === 'ArrowRight' || key === 'Enter') activate(selected, event.shiftKey);
   else if (key === '+' || key === '=') depth(query.depth + 1);
   else if (key === '-') depth(query.depth - 1);
   else if (key === 'Backspace') {
-    if (!event.repeat && query === renderedQuery && selected && !collectedIds.has(selected.id)) toggle(selected);
+    if (!event.shiftKey && !event.repeat && query === renderedQuery && selected && !collectedIds.has(selected.id)) toggle(selected);
   }
   else if (key.toLowerCase() === 'c' && !event.repeat) $('review').click();
   else if (key.toLowerCase() === 'd' && !event.repeat) beginDelete();
-  else if (key.toLowerCase() === 'i') details(selected);
+  else if (key.toLowerCase() === 'i' && selected) details(selected);
   else return;
   event.preventDefault();
 });

@@ -317,7 +317,7 @@ impl Layout {
         let size = if v.capacity != 0 {
             format!("{} used", bytes(used))
         } else {
-            bytes(v.current.bytes)
+            bytes(app.chart_bytes())
         };
         if right >= pos + width(&size) + 2 {
             pos = c.text(pos, y, right - pos, &size, SUB) + 3;
@@ -351,10 +351,17 @@ impl Layout {
         let y = self.top;
         let mut x = area.x;
         let mut end = area.x + area.w;
-        if self.chart.is_none() {
-            let size = bytes(app.view.current.bytes);
-            end = c.right(end, y, area.w / 2, &size, MINT) - 1;
-        } else if area.w >= 31 {
+        if let Some(days) = app.here.query.older_than {
+            let mut label = format!("Older than {days}d");
+            if width(&label) + 4 > area.w {
+                label = format!(">{days}d");
+            }
+            end = c.right(end, y, area.w - 4, &label, MINT) - 2;
+        }
+        if self.chart.is_none() && end >= x + 20 {
+            let size = bytes(app.chart_bytes());
+            end = c.right(end, y, (end - x) / 2, &size, MINT) - 1;
+        } else if self.chart.is_some() && end >= x + 31 {
             let n = app.here.query.depth;
             let label = if n == 1 {
                 "1 ring".to_owned()
@@ -460,6 +467,9 @@ impl Layout {
                 Phase::Drain => ("Deleting", motion.seconds(), "Esc cancel", RED),
                 Phase::Review => ("Selected", bytes(motion.amount), "", RED),
                 Phase::Cancel if motion.active() => ("Kept", bytes(motion.amount), "", MINT),
+                _ if app.view.matched_bytes.is_some() => {
+                    ("Found", bytes(app.chart_bytes()), up, INK)
+                }
                 _ => (current.name.as_str(), bytes(current.bytes), up, INK),
             };
             label(c, middle, side, &size, tint, true);
@@ -477,6 +487,8 @@ impl Layout {
         } else {
             let desc = if app.view.scanning {
                 "Scanning…"
+            } else if app.view.matched_bytes.is_some() && app.view.total == 0 {
+                "No matches in this folder"
             } else if current.errors > 0 {
                 "No readable items"
             } else if app.view.total == 0 && app.here.query.search.is_empty() {
@@ -502,11 +514,17 @@ impl Layout {
         }
         let mut path = trail(current, entry);
         if self.list.is_none() {
-            path.push_str(&format!(
-                "   {}   {}",
-                bytes(entry.bytes),
-                percent(entry.bytes, current.bytes)
-            ));
+            if let Some(total) = app.view.matched_bytes
+                && entry.id == current.id
+            {
+                path.push_str(&format!("   {} matched", bytes(total)));
+            } else {
+                path.push_str(&format!(
+                    "   {}   {}",
+                    bytes(entry.bytes),
+                    percent(entry.bytes, app.chart_bytes())
+                ));
+            }
         }
         c.center(
             area.x,
@@ -516,7 +534,8 @@ impl Layout {
             color,
             true,
         );
-        zones.key(area.x, self.bottom, area.w, 'i');
+        let key = if entry.id == current.id { 'I' } else { 'i' };
+        zones.key(area.x, self.bottom, area.w, key);
         Ok(())
     }
 
@@ -531,11 +550,24 @@ impl Layout {
         let end = x + area.w;
         let path = trail(current, entry);
         c.text(x, y, area.w, &tail(&path, area.w), color);
-        zones.key(x, y, area.w, 'i');
+        let key = if entry.id == current.id { 'I' } else { 'i' };
+        zones.key(x, y, area.w, key);
+        if let Some(total) = app.view.matched_bytes
+            && entry.id == current.id
+        {
+            let size = format!("{} matched", bytes(total));
+            c.title(x, y + step, area.w, &size, INK);
+            let folder = format!("{} in folder", bytes(current.bytes));
+            c.text(x, y + step * 2, area.w, &folder, SUB);
+            c.line(x, y + step * 2 + 2, area.w);
+            return;
+        }
         let size = bytes(entry.bytes);
         let next = c.title(x, y + step, area.w, &size, INK);
         let share = if entry.id == current.id {
             "allocated".to_owned()
+        } else if let Some(total) = app.view.matched_bytes {
+            format!("{} of matches", percent(entry.bytes, total))
         } else {
             format!(
                 "{} of {}",
@@ -663,19 +695,20 @@ impl Layout {
         c.put(end - 1, y, arrow, MINT);
         zones.key(at, y, end - at - 2, 's');
         zones.key(end - 2, y, 2, 'r');
-        let label = if q.search.is_empty() {
+        let filtered = q.older_than.is_some() || !q.search.is_empty();
+        let label = if !filtered {
             format!("Contents of {}", app.view.current.name)
         } else {
-            format!("{} matches  /  {}", number(app.view.total as u64), q.search)
+            let n = app.view.total as u64;
+            let unit = if n == 1 { "match" } else { "matches" };
+            if q.search.is_empty() {
+                format!("{} {unit} · {}", number(n), bytes(app.chart_bytes()))
+            } else {
+                format!("{} {unit}  /  {}", number(n), q.search)
+            }
         };
         let space = at - x - 1;
-        c.title(
-            x,
-            y,
-            space,
-            &label,
-            if q.search.is_empty() { INK } else { MINT },
-        );
+        c.title(x, y, space, &label, if filtered { MINT } else { INK });
         zones.key(x, y, space, '/');
     }
 
@@ -688,7 +721,7 @@ impl Layout {
                 } else {
                     "Empty · Esc to browse"
                 }
-            } else if !app.here.query.search.is_empty() {
+            } else if app.here.query.older_than.is_some() || !app.here.query.search.is_empty() {
                 "No matches in this folder"
             } else if app.view.scanning {
                 "Scanning…"
@@ -717,15 +750,16 @@ impl Layout {
             app.view
                 .chart
                 .first()
-                .map_or(app.view.current.bytes, |e| e.bytes)
+                .map_or(app.chart_bytes(), |e| e.bytes)
         };
         let total = if app.review {
             collected(app)
         } else {
-            app.view.current.bytes
+            app.chart_bytes()
         };
         let end = area.x + area.w - usize::from(scroll);
-        let full_path = app.review || !app.here.query.search.is_empty();
+        let full_path =
+            app.review || app.here.query.older_than.is_some() || !app.here.query.search.is_empty();
         let sort = app.here.query.sort.trim_start_matches('-');
         for i in cur.top..(cur.top + self.rows).min(n) {
             let Some(entry) = app.row(i) else { continue };
@@ -825,13 +859,21 @@ impl Layout {
                 c.put(stop - 1, y, '!', GOLD);
                 stop -= 2;
             }
-            let name = if full_path { &entry.path } else { &entry.name };
             let len = stop.saturating_sub(x + 2);
             let name_len = len.saturating_sub(usize::from(entry.dir));
             let name = if full_path {
-                tail(name, name_len)
+                let path = if app.review {
+                    &entry.path
+                } else {
+                    entry
+                        .path
+                        .strip_prefix(&app.view.current.path)
+                        .unwrap_or(&entry.path)
+                        .trim_start_matches('/')
+                };
+                tail(path, name_len)
             } else {
-                name.as_str().into()
+                entry.name.as_str().into()
             };
             let next = if focused {
                 c.title(
@@ -1167,6 +1209,14 @@ impl Layout {
             "Select"
         };
         let backspace = if c.w < 28 { "⌫" } else { "Backspace" };
+        let manager = app.manager.unwrap_or_default();
+        let escape = if !app.here.query.search.is_empty() {
+            "Clear search"
+        } else if app.here.query.older_than.is_some() {
+            "Clear filter"
+        } else {
+            "Up"
+        };
         let actions: &[(&str, &str, KeyCode)] = match &app.popup {
             Some(Popup::Preparing { .. } | Popup::Delete { .. }) => unreachable!(),
             Some(Popup::Help | Popup::Report(_)) => &[
@@ -1179,6 +1229,7 @@ impl Layout {
                 ("Esc", "Close", Esc),
                 ("p", "Parent", Char('p')),
                 ("y", "Copy path", Char('y')),
+                ("o", manager, Char('o')),
                 (
                     "Backspace",
                     if app.review { "Remove" } else { "Collect" },
@@ -1207,6 +1258,7 @@ impl Layout {
                 ("Esc", "Back", Esc),
                 ("↵", "Open", Enter),
                 ("Y", "Copy paths", Char('Y')),
+                ("o", manager, Char('o')),
             ],
             None if c.w < 55 => &[
                 ("v", select, Char('v')),
@@ -1224,6 +1276,8 @@ impl Layout {
                 ("C", "Review", Char('c')),
                 ("Tab", "List", Tab),
                 ("i", "Details", Char('i')),
+                ("o", manager, Char('o')),
+                ("y", "Copy path", Char('y')),
                 ("?", "Help", Char('?')),
                 ("q", "Quit", Char('q')),
             ],
@@ -1234,8 +1288,10 @@ impl Layout {
                 ("V", "View", Char('V')),
                 ("/", "Find", Char('/')),
                 ("C", "Review", Char('c')),
-                ("Esc", "Up", Esc),
+                ("Esc", escape, Esc),
                 ("s", "Sort", Char('s')),
+                ("o", manager, Char('o')),
+                ("y", "Copy path", Char('y')),
                 ("R", "Refresh", Char('R')),
                 ("?", "Help", Char('?')),
                 ("q", "Quit", Char('q')),
@@ -1251,6 +1307,16 @@ impl Layout {
             1
         };
         for &(key, title, action) in actions {
+            if action == Char('o') && app.manager.is_none() {
+                continue;
+            }
+            if action == Backspace
+                && !app.review
+                && app.here.query.older_than.is_some()
+                && app.selected().is_none_or(|e| e.id == app.view.current.id)
+            {
+                continue;
+            }
             if app.deleting && matches!(action, Backspace | Char('v' | 'c')) {
                 continue;
             }
@@ -1261,6 +1327,7 @@ impl Layout {
                 && !app.review
                 && !app.can_ascend()
                 && app.here.query.search.is_empty()
+                && app.here.query.older_than.is_none()
             {
                 continue;
             }
@@ -1545,8 +1612,9 @@ const HELP: &[(&str, &str)] = &[
         "[  ]  ~",
         "Back · forward · scan root (each has its own collector)",
     ),
-    ("PgUp PgDn", "Page up / down"),
-    ("Home End  g G", "First / last item"),
+    ("gg  G", "First / last item · Home / End"),
+    ("Ctrl+D  Ctrl+U", "Half a page down / up"),
+    ("Ctrl+F  Ctrl+B", "Full page down / up · PgDn / PgUp"),
     ("Tab", "Switch between list and rings"),
     (
         "← →  on rings",
@@ -1557,18 +1625,19 @@ const HELP: &[(&str, &str)] = &[
     ("/", "Find names in this subtree · Enter keeps the results"),
     (
         "Esc",
-        "Close panels or clear search first · go up past the scan root",
+        "Close panels · clear search, then age filter · go up",
     ),
     ("R", "Refresh index · load a completed update"),
     (
         "s  r",
         "Sort by size, name, modified, files · reverse order",
     ),
-    ("i  I  p", "Details · current folder · containing folder"),
     (
-        "y  Y",
-        "Request copy of path / collector via terminal OSC 52",
+        "i  I  p",
+        "Details · current folder · containing folder in Diskbloom",
     ),
+    ("o", "Reveal in Finder or File Manager (desktop only)"),
+    ("y  Y", "Copy path · copy all collector paths"),
     (
         "Mouse",
         "Hover for details · click to open · wheel to scroll",
@@ -1581,6 +1650,6 @@ const HELP: &[(&str, &str)] = &[
     ),
     (
         "Rings",
-        "Each arc is a share of the current folder. Gaps can be small omitted items or a folder’s own allocation.",
+        "Arcs show a share of the folder, or of matching bytes with an age filter. Gaps can be small omitted items or a folder’s own allocation.",
     ),
 ];

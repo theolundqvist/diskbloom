@@ -7,7 +7,6 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use crossterm::{
     cursor::{Hide, Show},
     event::{
@@ -136,6 +135,8 @@ struct App<'a> {
     hover: Option<Hit>,
     mode: Mode,
     editing: Option<usize>,
+    pending_g: Option<Instant>,
+    manager: Option<&'static str>,
     marks: Vec<Entry>,
     marks_loaded: bool,
     deleting: bool,
@@ -155,8 +156,9 @@ struct App<'a> {
 }
 
 impl<'a> App<'a> {
-    fn new(scan: &'a mut Session) -> io::Result<Self> {
+    fn new(scan: &'a mut Session, older_than: Option<u32>) -> io::Result<Self> {
         let mut here = Place::default();
+        here.query.older_than = older_than;
         let (view, state) = here.open(scan)?;
         let mut chart = Chart::default();
         chart.update(&view, here.query.depth);
@@ -174,6 +176,8 @@ impl<'a> App<'a> {
             hover: None,
             mode: Mode::Split,
             editing: None,
+            pending_g: None,
+            manager: crate::desktop::manager(),
             marks: Vec::new(),
             marks_loaded: false,
             deleting: false,
@@ -221,6 +225,10 @@ impl<'a> App<'a> {
         } else {
             self.view.total
         }
+    }
+
+    fn chart_bytes(&self) -> u64 {
+        self.view.matched_bytes.unwrap_or(self.view.current.bytes)
     }
 
     fn row(&self, index: usize) -> Option<&Entry> {
@@ -286,6 +294,15 @@ impl<'a> App<'a> {
         }
     }
 
+    fn path_id(&self) -> Option<u32> {
+        self.selected().map(|e| e.id).or_else(|| {
+            (!self.review
+                && self.here.query.older_than.is_none()
+                && self.here.query.search.is_empty())
+            .then_some(self.view.current.id)
+        })
+    }
+
     fn visible_arc(&self) -> Option<Slot> {
         self.arc.or_else(|| self.chart.find(self.selected()?.id))
     }
@@ -315,6 +332,7 @@ impl<'a> App<'a> {
             || self.view.current.id != view.current.id
             || self.chart.depth() != self.here.query.depth
             || self.view.current.bytes != view.current.bytes
+            || self.view.matched_bytes != view.matched_bytes
             || !same_arcs(&self.view.chart, &view.chart);
         self.view = view;
         if rebuild {
@@ -324,7 +342,10 @@ impl<'a> App<'a> {
             }
             self.arc = arc.and_then(|id| self.chart.find(id));
         }
-        if scanning && scanned != self.view.scanned && self.anchor.take().is_some() {
+        if scanning
+            && (!self.view.scanning || scanned != self.view.scanned)
+            && self.anchor.take().is_some()
+        {
             self.notify("Scan changed · select again");
         }
         self.track(track);
@@ -367,6 +388,10 @@ impl<'a> App<'a> {
         let Some(id) = id else {
             return Ok(());
         };
+        self.focus_id(id)
+    }
+
+    fn focus_id(&mut self, id: u32) -> io::Result<()> {
         if let Some(i) = self.view.items.iter().position(|row| row.id == id) {
             self.here.cursor.index = self.here.query.offset + i;
             return Ok(());
@@ -374,39 +399,16 @@ impl<'a> App<'a> {
         if self.view.items.len() == self.view.total {
             return Ok(());
         }
-        let Some(target) = self.scan.collect(vec![id])?.pop() else {
-            return Ok(());
-        };
-        let mut query = Query {
+        let query = Query {
             depth: 0,
-            limit: 32,
+            limit: 1,
+            focus: Some(id),
             ..self.here.query.clone()
         };
-        let (mut low, mut high) = (0, self.view.total);
-        while low < high {
-            query.offset = low + (high - low).saturating_sub(query.limit) / 2;
-            let Some(page) = self.scan.view(&query)? else {
-                break;
-            };
-            if let Some(i) = page.items.iter().position(|row| row.id == id) {
-                self.here.cursor.index = query.offset + i;
-                break;
-            }
-            let Some(first) = page.items.first() else {
-                break;
-            };
-            let order = match query.sort.trim_start_matches('-') {
-                "name" => std::cmp::Ordering::Equal,
-                "modified" => first.modified.cmp(&target.modified),
-                "files" => first.files.cmp(&target.files),
-                _ => first.bytes.cmp(&target.bytes),
-            }
-            .then_with(|| target.name.cmp(&first.name));
-            if order.is_lt() ^ query.sort.starts_with('-') {
-                high = query.offset;
-            } else {
-                low = query.offset + page.items.len();
-            }
+        if let Some(page) = self.scan.view(&query)?
+            && page.items.first().is_some_and(|row| row.id == id)
+        {
+            self.here.cursor.index = page.offset;
         }
         Ok(())
     }
@@ -518,6 +520,7 @@ impl<'a> App<'a> {
     }
 
     fn reset_filter(&mut self) -> io::Result<()> {
+        self.finish_reflow();
         self.anchor = None;
         self.here.query.offset = 0;
         self.here.cursor = Cursor::default();
@@ -544,6 +547,7 @@ impl<'a> App<'a> {
         let mut next = Place::default();
         next.query.id = id;
         next.query.depth = self.here.query.depth;
+        next.query.older_than = self.here.query.older_than;
         next.query.sort.clone_from(&self.here.query.sort);
         let old = std::mem::replace(&mut self.here, next);
         let track = old.query.id;
@@ -621,11 +625,11 @@ impl<'a> App<'a> {
 
     fn parent(&mut self) -> io::Result<()> {
         if let Some(parent) = self.view.ancestors.last() {
-            if self
-                .back
-                .last()
-                .is_some_and(|p| p.scope.is_none() && p.query.id == parent.id)
-            {
+            if self.back.last().is_some_and(|p| {
+                p.scope.is_none()
+                    && p.query.id == parent.id
+                    && p.query.older_than == self.here.query.older_than
+            }) {
                 self.history(false)?;
             } else {
                 self.visit(parent.id)?;
@@ -636,6 +640,7 @@ impl<'a> App<'a> {
             let result = opened.and_then(|scan| {
                 let mut next = Place::default();
                 next.query.depth = self.here.query.depth;
+                next.query.older_than = self.here.query.older_than;
                 next.query.sort.clone_from(&self.here.query.sort);
                 next.scope = Some(Box::new(Scope {
                     scan,
@@ -682,9 +687,13 @@ impl<'a> App<'a> {
     }
 
     fn reveal(&mut self) -> io::Result<()> {
-        let Some(id) = self.selected().map(|e| e.id) else {
+        let Some(entry) = self.selected() else {
             return Ok(());
         };
+        let id = entry.id;
+        let hidden = self.view.modified_before.is_some_and(|before| {
+            entry.modified >= before || (entry.dir && (self.view.scanning || entry.errors > 0))
+        });
         let q = Query {
             id,
             limit: 1,
@@ -695,13 +704,14 @@ impl<'a> App<'a> {
             && let Some(parent) = view.ancestors.last()
         {
             self.visit(parent.id)?;
-            if !self.here.query.search.is_empty() {
+            if hidden || !self.here.query.search.is_empty() {
+                if hidden {
+                    self.here.query.older_than = None;
+                }
                 self.here.query.search.clear();
                 self.reset_filter()?;
             }
-            if let Some(i) = self.view.items.iter().position(|e| e.id == id) {
-                self.here.cursor.index = self.here.query.offset + i;
-            }
+            self.focus_id(id)?;
         }
         Ok(())
     }
@@ -802,10 +812,12 @@ impl<'a> App<'a> {
                     ..self.here.query.clone()
                 };
                 page = self.scan.view(&query)?;
-                let Some(page) = page
-                    .as_ref()
-                    .filter(|v| v.items.len() == range.len() && v.scanned == self.view.scanned)
-                else {
+                let Some(page) = page.as_ref().filter(|v| {
+                    v.items.len() == range.len()
+                        && v.scanned == self.view.scanned
+                        && v.scanning == self.view.scanning
+                        && v.total == self.view.total
+                }) else {
                     self.notify("Scan changed · select again");
                     return Ok(());
                 };
@@ -822,6 +834,10 @@ impl<'a> App<'a> {
                     ids.remove(pos);
                     self.save_marks(Some(ids), Phase::Undo);
                 }
+                return Ok(());
+            }
+            if self.here.query.older_than.is_some() && id == self.view.current.id {
+                self.notify("Clear the age filter to collect the whole folder");
                 return Ok(());
             }
             ids.push(id);
@@ -1006,26 +1022,37 @@ impl<'a> App<'a> {
         }
     }
 
-    fn copy(&mut self, all: bool) -> io::Result<()> {
-        let payload = if all {
+    fn copy(&mut self, all: bool) {
+        let ids = if all {
             if self.marks.is_empty() {
                 self.notify("Collector is empty");
-                return Ok(());
+                return;
             }
-            let paths = self
-                .marks
-                .iter()
-                .map(|e| e.path.as_str())
-                .collect::<Vec<_>>();
-            STANDARD.encode(paths.join("\n"))
+            self.mark_ids()
+        } else if let Some(id) = self.path_id() {
+            vec![id]
         } else {
-            STANDARD.encode(&self.selected().unwrap_or(&self.view.current).path)
+            self.notify("No path selected");
+            return;
         };
-        let mut out = io::stdout().lock();
-        write!(out, "\x1b]52;c;{payload}\x07")?;
-        out.flush()?;
-        self.notify("Copy requested via OSC 52");
-        Ok(())
+        match self.scan.copy_paths(ids) {
+            Ok(message) => self.notify(message),
+            Err(error) => self.notify(format!("Cannot copy: {error}")),
+        }
+    }
+
+    fn show_in_manager(&mut self) {
+        let Some(manager) = self.manager else {
+            self.notify("No desktop here · y copies the path");
+            return;
+        };
+        let Some(id) = self.path_id() else {
+            self.notify("No path selected");
+            return;
+        };
+        if let Err(error) = self.scan.reveal(id) {
+            self.notify(format!("Cannot reveal in {manager}: {error}"));
+        }
     }
 
     fn move_by(&mut self, delta: isize) {
@@ -1130,26 +1157,57 @@ impl<'a> App<'a> {
         self.reset_filter()
     }
 
-    fn key(&mut self, key: KeyEvent) -> io::Result<()> {
+    fn key(&mut self, mut key: KeyEvent) -> io::Result<()> {
         use KeyCode::*;
-        if key.kind == KeyEventKind::Release
-            || (key.kind == KeyEventKind::Repeat
-                && (self.reviewing_delete()
-                    || (self.editing.is_none() && matches!(key.code, Char('v' | 'V')))
-                    || matches!(
+        if key.kind == KeyEventKind::Release {
+            return Ok(());
+        }
+        let pending_g = self.pending_g.take();
+        if key.kind == KeyEventKind::Repeat
+            && (self.reviewing_delete()
+                || (self.editing.is_none()
+                    && key.modifiers != KeyModifiers::CONTROL
+                    && matches!(
                         key.code,
-                        Backspace | Char('d' | 'D' | 'x' | 'X' | 'c' | 'C')
+                        Backspace
+                            | Char('v' | 'V' | 'd' | 'D' | 'x' | 'X' | 'c' | 'C')
+                            | Char('g' | 'o' | 'y' | 'Y')
                     )))
         {
             return Ok(());
         }
+        if self.editing.is_none()
+            && self.popup.is_none()
+            && key.modifiers.is_empty()
+            && key.code == Char('g')
+        {
+            if pending_g.is_none_or(|start| start.elapsed() > Duration::from_millis(800)) {
+                self.pending_g = Some(Instant::now());
+                return Ok(());
+            }
+            key.code = Home;
+        }
         self.arrival = None;
         self.notice = None;
-        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, Char('c' | 'd')) {
+        if key.modifiers == KeyModifiers::CONTROL && key.code == Char('c') {
             self.quit = true;
         } else if self.editing.is_some() {
             self.edit(key)?;
-        } else if key.modifiers.contains(KeyModifiers::ALT)
+        } else if key.modifiers == KeyModifiers::CONTROL && self.popup.is_none() {
+            let half = (self.page / 2).max(1) as isize;
+            let full = self.page as isize;
+            let delta = match key.code {
+                Char('d') => half,
+                Char('u') => -half,
+                Char('f') => full,
+                Char('b') => -full,
+                _ => return Ok(()),
+            };
+            self.arc = None;
+            let cur = self.cursor_mut();
+            cur.index = cur.index.saturating_add_signed(delta);
+            cur.top = cur.top.saturating_add_signed(delta);
+        } else if key.modifiers == KeyModifiers::ALT
             && matches!(key.code, Left | Right)
             && self.popup.is_none()
         {
@@ -1162,9 +1220,11 @@ impl<'a> App<'a> {
                 if self.start_selection() {
                     self.move_by(if key.code == Up { -1 } else { 1 });
                 }
-            } else if key.code == Char('v') && key.modifiers == KeyModifiers::SHIFT {
-                self.command(Char('V'))?;
-            } else {
+            } else if key.modifiers == KeyModifiers::SHIFT
+                && let Char(c @ ('v' | 'g' | 'y')) = key.code
+            {
+                self.command(Char(c.to_ascii_uppercase()))?;
+            } else if key.modifiers.is_empty() || !matches!(key.code, Enter | Backspace) {
                 self.command(key.code)?;
             }
         }
@@ -1213,14 +1273,7 @@ impl<'a> App<'a> {
                     return Ok(());
                 }
                 Char('d' | 'D' | 'x' | 'X' | ' ') => return Ok(()),
-                Backspace
-                | Up
-                | Down
-                | PageUp
-                | PageDown
-                | Home
-                | End
-                | Char('g' | 'G' | 'j' | 'k') => {}
+                Backspace | Up | Down | PageUp | PageDown | Home | End | Char('G' | 'j' | 'k') => {}
                 _ => self.anchor = None,
             }
         }
@@ -1230,7 +1283,7 @@ impl<'a> App<'a> {
             Down | Char('j') => self.move_by(1),
             PageUp => self.move_by(-(self.page as isize)),
             PageDown => self.move_by(self.page as isize),
-            Home | Char('g') | End | Char('G') => {
+            Home | End | Char('G') => {
                 let last = matches!(key, End | Char('G'));
                 if self.popup.is_some() {
                     self.scroll = if last { usize::MAX } else { 0 };
@@ -1246,7 +1299,8 @@ impl<'a> App<'a> {
             Esc | Char('?') if self.popup.is_some() => self.popup = None,
             Enter if matches!(self.popup, Some(Popup::Report(_))) => self.popup = None,
             _ if matches!(self.popup, Some(Popup::Help | Popup::Report(_))) => {}
-            Char('y' | 'Y') => self.copy(key == Char('Y'))?,
+            Char('y' | 'Y') => self.copy(key == Char('Y')),
+            Char('o') => self.show_in_manager(),
             Backspace => self.collect(false)?,
             Char('p') => self.reveal()?,
             Enter | Right | Char('l') if self.popup.is_some() => {
@@ -1262,7 +1316,11 @@ impl<'a> App<'a> {
                 self.popup = Some(Popup::Help);
                 self.scroll = 0;
             }
-            Char('i') => self.info(self.selected().unwrap_or(&self.view.current).id)?,
+            Char('i') => {
+                if let Some(id) = self.path_id() {
+                    self.info(id)?;
+                }
+            }
             Char('I') => self.info(self.view.current.id)?,
             Char('e') => {
                 if let Some(result) = &mut self.outcome {
@@ -1315,6 +1373,10 @@ impl<'a> App<'a> {
             }
             Esc if !self.here.query.search.is_empty() => {
                 self.here.query.search.clear();
+                self.reset_filter()?;
+            }
+            Esc if self.here.query.older_than.is_some() => {
+                self.here.query.older_than = None;
                 self.reset_filter()?;
             }
             Left | Char('h') if self.arc.is_some() => {
@@ -1529,8 +1591,8 @@ impl Drop for Terminal {
     }
 }
 
-pub fn run(scan: &mut Session) -> io::Result<()> {
-    let mut app = App::new(scan)?;
+pub fn run(scan: &mut Session, older_than: Option<u32>) -> io::Result<()> {
+    let mut app = App::new(scan, older_than)?;
     let mut term = Terminal::enter()?;
     let mut metrics = layout::Metrics::read()?;
     let mut frame = Canvas::default();
@@ -1652,6 +1714,9 @@ pub fn run(scan: &mut Session) -> io::Result<()> {
         }
         dirty = true;
         let event = event::read()?;
+        if !matches!(event, Event::Key(_)) {
+            app.pending_g = None;
+        }
         if app.start_due()
             && matches!(
                 event,

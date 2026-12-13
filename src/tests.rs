@@ -152,6 +152,86 @@ fn search_is_scoped_to_the_current_directory_and_paginates_in_sort_order() {
 }
 
 #[test]
+fn age_filter_groups_only_wholly_old_folders_and_keeps_real_paths_across_pages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let cutoff = 1_700_000_000;
+    let set_time = |name: &str, seconds| {
+        fs::File::open(root.join(name))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    };
+    fs::create_dir_all(root.join("mixed/archive")).unwrap();
+    for (name, time) in [
+        ("mixed/archive/old.log", cutoff - 10),
+        ("mixed/another.log", cutoff - 1),
+        ("mixed/boundary.log", cutoff),
+        ("mixed/new.log", cutoff + 1),
+        ("outside.log", cutoff - 20),
+    ] {
+        fs::write(root.join(name), [1; 8192]).unwrap();
+        set_time(name, time);
+    }
+    set_time("mixed/archive", cutoff - 1);
+    set_time("mixed", cutoff - 1);
+    let source = scan(&root);
+    let root_view = source.view(&Query::default()).unwrap();
+    let mixed = root_view.items.iter().find(|e| e.name == "mixed").unwrap();
+    let mut q = Query {
+        as_of: cutoff + 30 * 86_400,
+        older_than: Some(30),
+        sort: "name".into(),
+        ..Query::default()
+    };
+    let view = source.view(&q).unwrap();
+    assert_eq!(
+        view.items.iter().map(|e| &*e.name).collect::<Vec<_>>(),
+        ["another.log", "archive", "outside.log"]
+    );
+    assert_eq!(view.modified_before, Some(cutoff));
+    assert_eq!(
+        view.matched_bytes,
+        Some(view.items.iter().map(|e| e.bytes).sum())
+    );
+    assert_eq!(view.current.bytes, root_view.current.bytes);
+    assert_eq!(view.chart.len(), 3);
+    for entry in &view.chart {
+        let row = view.items.iter().find(|e| e.id == entry.id).unwrap();
+        assert_eq!(row.path, entry.path);
+        assert!(Path::new(&entry.path).exists());
+    }
+    q.id = mixed.id;
+    q.limit = 1;
+    q.offset = 1;
+    let next = source.view(&q).unwrap();
+    assert_eq!(next.total, 2);
+    assert_eq!(next.items[0].name, "archive");
+    assert_eq!(next.chart.len(), 2);
+    q.search = ".LOG".into();
+    let logs = source.view(&q).unwrap();
+    assert_eq!(logs.items[0].name, "old.log");
+    assert_eq!(logs.total, 2);
+    q.offset = 0;
+    q.focus = Some(logs.items[0].id);
+    let focus = source.view(&q).unwrap();
+    assert_eq!(focus.offset, 1);
+    assert_eq!(focus.items[0].name, "old.log");
+    q.sort = "-name".into();
+    let reversed = source.view(&q).unwrap();
+    assert_eq!(reversed.offset, 0);
+    assert_eq!(reversed.items[0].name, "old.log");
+    q.focus = Some(view.items[2].id);
+    assert_eq!(source.view(&q).unwrap().items[0].name, "old.log");
+    q.older_than = Some(31);
+    assert_eq!(source.view(&q).unwrap().matched_bytes, Some(0));
+    q.older_than = None;
+    assert_eq!(source.view(&q).unwrap().total, 4);
+    q.search.clear();
+    assert_eq!(source.view(&q).unwrap().total, 4);
+}
+
+#[test]
 fn parallel_listings_keep_search_scoped_and_count_shared_blocks_once() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

@@ -18,11 +18,19 @@ pub(super) struct Cache {
 #[derive(Default)]
 struct Listing {
     term: String,
+    age: Option<AgeMatches>,
     examined: u32,
     ids: Vec<u32>,
     order: Order,
     revision: u32,
     sorted: Range<usize>,
+}
+
+struct AgeMatches {
+    before: u64,
+    complete: bool,
+    bytes: u64,
+    largest: Vec<u32>,
 }
 
 struct Largest {
@@ -40,19 +48,24 @@ impl Cache {
             };
         }
         self.listing.fill(index, dir, q, view);
-        if q.depth == 0 || view.current.bytes == 0 {
+        let bytes = view.matched_bytes.unwrap_or(view.current.bytes);
+        if q.depth == 0 || bytes == 0 {
             return;
         }
         let listing = &self.listing;
-        let prefix = (listing.term.is_empty()
-            && listing.order == Order::default()
-            && listing.sorted.start == 0
-            && listing.sorted.end >= MAX_SIBLINGS.min(listing.ids.len()))
-        .then_some(listing.ids.as_slice());
+        let prefix = if let Some(age) = &listing.age {
+            Some(age.largest.as_slice())
+        } else {
+            (listing.term.is_empty()
+                && listing.order == Order::default()
+                && listing.sorted.start == 0
+                && listing.sorted.end >= MAX_SIBLINGS.min(listing.ids.len()))
+            .then_some(listing.ids.as_slice())
+        };
         let mut chart = Chart {
             index,
             cache: &mut self.chart,
-            minimum: view.current.bytes.div_ceil(360),
+            minimum: bytes.div_ceil(360),
         };
         view.chart = chart.children(&view.current, q.depth.min(MAX_DEPTH), 1, prefix);
     }
@@ -65,6 +78,74 @@ impl Listing {
             needle: &term,
             ..Matcher::default()
         };
+        if let Some(before) = view.modified_before {
+            let complete = !view.scanning;
+            if term != self.term
+                || self
+                    .age
+                    .as_ref()
+                    .is_none_or(|a| a.before != before || a.complete != complete)
+            {
+                self.ids.clear();
+                self.examined = 0;
+                self.sorted = 0..0;
+                self.age = Some(AgeMatches {
+                    before,
+                    complete,
+                    bytes: 0,
+                    largest: Vec::new(),
+                });
+            }
+            let age = self.age.as_mut().unwrap();
+            if self.examined < dir.end {
+                let start = self.ids.len();
+                let mut pending = vec![dir];
+                while let Some(parent) = pending.pop() {
+                    for id in parent.children() {
+                        let child = index.folder(id);
+                        if id >= self.examined
+                            && index.modified(id) < before
+                            && child.is_none_or(|d| age.complete && d.errors == 0)
+                            && (term.is_empty() || matcher.matches(index.name(id)))
+                        {
+                            self.ids.push(id);
+                            age.bytes = age.bytes.saturating_add(index.bytes(id));
+                        } else if let Some(d) = child
+                            && d.end > self.examined
+                        {
+                            pending.push(d);
+                        }
+                    }
+                }
+                let candidates = age
+                    .largest
+                    .drain(..)
+                    .chain(self.ids[start..].iter().copied());
+                age.largest = top(index, candidates, 1);
+                self.examined = dir.end;
+                self.sorted = 0..0;
+            }
+            view.matched_bytes = Some(age.bytes);
+        } else {
+            if self.age.take().is_some() {
+                self.ids.clear();
+                self.examined = 0;
+                self.sorted = 0..0;
+            }
+            self.list_names(index, dir, q.id, &term, &mut matcher);
+        }
+        self.term = term;
+        self.page(index, dir, q, view);
+    }
+
+    fn list_names(
+        &mut self,
+        index: &Index,
+        dir: &Folder,
+        root: u32,
+        term: &str,
+        matcher: &mut Matcher<'_>,
+    ) {
         let end = if term.is_empty() {
             dir.children
         } else {
@@ -82,7 +163,7 @@ impl Listing {
         if self.examined < end {
             if term.is_empty() {
                 self.ids.extend(dir.children().skip(self.examined as usize));
-            } else if q.id == 0 && index.detached.is_empty() {
+            } else if root == 0 && index.detached.is_empty() {
                 self.ids.extend(
                     (self.examined.max(1)..end).filter(|&id| matcher.matches(index.name(id))),
                 );
@@ -105,7 +186,9 @@ impl Listing {
             self.examined = end;
             self.sorted = 0..0;
         }
-        self.term = term;
+    }
+
+    fn page(&mut self, index: &Index, dir: &Folder, q: &Query, view: &mut View) {
         let order = Order::parse(&q.sort);
         let revision = dir.files + dir.dirs;
         if order != self.order || (order.recursive() && self.revision != revision) {
@@ -114,7 +197,18 @@ impl Listing {
         self.order = order;
         self.revision = revision;
         view.total = self.ids.len();
-        let start = q.offset.min(view.total);
+        view.offset = match q.focus {
+            Some(target) if self.ids.contains(&target) => {
+                let rank = self
+                    .ids
+                    .iter()
+                    .filter(|&&id| order.compare(index, id, target).is_lt())
+                    .count();
+                rank - rank % q.limit
+            }
+            _ => q.offset,
+        };
+        let start = view.offset.min(view.total);
         let end = start.saturating_add(q.limit.min(MAX_PAGE)).min(view.total);
         if start == end {
             return;
@@ -136,7 +230,7 @@ impl Listing {
         view.items = self.ids[start..end]
             .iter()
             .map(|&id| {
-                if self.term.is_empty() {
+                if self.term.is_empty() && self.age.is_none() {
                     index.entry_under(id, &view.current.path)
                 } else {
                     index.entry(id)
@@ -275,7 +369,13 @@ impl Chart<'_> {
             .iter()
             .take(MAX_SIBLINGS)
             .take_while(|&&id| index.bytes(id) >= min)
-            .map(|&id| index.entry_under(id, &parent.path))
+            .map(|&id| {
+                if index.node(id).parent == parent.id {
+                    index.entry_under(id, &parent.path)
+                } else {
+                    index.entry(id)
+                }
+            })
             .collect();
         if depth > 1 {
             // Use one angular scale for the entire tree. A deep slice may not
@@ -291,9 +391,17 @@ impl Chart<'_> {
 }
 
 fn largest(index: &Index, dir: &Folder, min: u64) -> Largest {
+    Largest {
+        revision: dir.files + dir.dirs,
+        minimum: min,
+        ids: top(index, dir.children(), min),
+    }
+}
+
+fn top(index: &Index, candidates: impl Iterator<Item = u32>, min: u64) -> Vec<u32> {
     let cmp = |&a: &u32, &b: &u32| Order::default().compare(index, a, b);
     let mut ids = Vec::new();
-    for id in dir.children() {
+    for id in candidates {
         if index.bytes(id) < min {
             continue;
         }
@@ -308,9 +416,5 @@ fn largest(index: &Index, dir: &Folder, min: u64) -> Largest {
         ids.truncate(MAX_SIBLINGS);
     }
     ids.sort_unstable_by(cmp);
-    Largest {
-        revision: dir.files + dir.dirs,
-        minimum: min,
-        ids,
-    }
+    ids
 }

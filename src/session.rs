@@ -104,7 +104,7 @@ fn private_dir() -> io::Result<PathBuf> {
 
 fn endpoint(dir: &Path, root: &Path, id: (u64, u64)) -> PathBuf {
     let mut key = DefaultHasher::new();
-    const INDEX_PROTOCOL: &str = "0.6.0";
+    const INDEX_PROTOCOL: &str = "0.7.0";
     (INDEX_PROTOCOL, root, id).hash(&mut key);
     dir.join(format!("{:016x}.sock", key.finish()))
 }
@@ -247,6 +247,38 @@ impl Session {
         self.call(Request::Collect(ids))
     }
 
+    pub fn reveal(&mut self, id: u32) -> io::Result<()> {
+        let (_, path) = self
+            .selected(vec![id])?
+            .pop()
+            .ok_or_else(|| io::Error::other("Item no longer in this map"))?;
+        crate::scan::CheckedRoot::open(&self.root, self.identity)?.stamp(&path)?;
+        let item = if path.is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(std::ffi::OsStr::from_bytes(&path))
+        };
+        crate::desktop::reveal(&item)
+    }
+
+    pub fn copy_paths(&mut self, ids: Vec<u32>) -> io::Result<&'static str> {
+        let entries = self.selected(ids)?;
+        let mut text = Vec::new();
+        for (_, path) in entries {
+            if !text.is_empty() {
+                text.push(b'\n');
+            }
+            text.extend_from_slice(self.root.as_os_str().as_bytes());
+            if !path.is_empty() {
+                if text.last() != Some(&b'/') {
+                    text.push(b'/');
+                }
+                text.extend_from_slice(&path);
+            }
+        }
+        crate::desktop::copy(&text)
+    }
+
     pub fn refresh(&mut self) -> io::Result<State> {
         self.call(Request::Refresh)
     }
@@ -328,16 +360,21 @@ fn serve(stream: UnixStream, shared: &Mutex<Store>) -> io::Result<()> {
     };
     reply(input.get_mut(), Ok(true))?;
     let mut handoff = None;
+    // Keep the cutoff stable while paging or extending a selection.
+    let mut as_of = unix_time();
     loop {
         let req = receive(&mut input)?;
         let out = input.get_mut();
         match req {
             Request::Open { .. } => return Err(io::Error::other("already opened")),
             Request::View(mut q) => {
-                let view = scan.scoped_view(scope, &mut q);
-                reply(out, Ok(view))?;
+                q.as_of = as_of;
+                reply(out, Ok(scan.scoped_view(scope, &mut q)))?;
             }
-            Request::Browse(mut q) => reply(out, Ok(scan.visible().scoped_view(scope, &mut q)))?,
+            Request::Browse(mut q) => {
+                q.as_of = as_of;
+                reply(out, Ok(scan.visible().scoped_view(scope, &mut q)))?;
+            }
             Request::Hide(ids) => {
                 if handoff.is_some() || ids.is_empty() || ids.len() > 500 || ids.contains(&0) {
                     return reply::<()>(out, Err(io::Error::other("Invalid cleanup selection")));
@@ -383,6 +420,7 @@ fn serve(stream: UnixStream, shared: &Mutex<Store>) -> io::Result<()> {
                             .scope(&relative, identity)
                             .ok_or_else(|| io::Error::other("folder no longer indexed"))?;
                         scan = store.current.clone();
+                        as_of = unix_time();
                     }
                     Ok(store.state(&scan))
                 })();

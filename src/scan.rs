@@ -252,6 +252,9 @@ impl Scan {
         let mut view = View {
             current,
             ancestors,
+            modified_before: q
+                .older_than
+                .map(|days| q.as_of.saturating_sub(u64::from(days) * 86_400)),
             started_at: self.started_at,
             indexed_from: index.root.clone(),
             scanning: index.elapsed.is_none(),

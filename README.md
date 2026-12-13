@@ -23,6 +23,7 @@ cargo install --locked --git https://github.com/theolundqvist/diskbloom.git
 ```sh
 diskbloom ~/Downloads             # terminal
 diskbloom --web ~                 # open the printed URL in a browser
+diskbloom --older-than 90 ~/Downloads  # last edited more than 90 days ago
 ```
 
 Omit the directory to explore the current folder. The first visit scans it. Reopen to use the same in-memory index, including while it’s building. A timestamp marks the start of the scan, not a guarantee that the disk is unchanged. Press `R` to refresh or start with `--fresh`. The terminal keeps the last full map visible during a refresh and refreshes on open after 15 minutes. A selection keeps its original index until you clear it and load the update.
@@ -35,10 +36,13 @@ A private worker keeps the index in memory for an hour after the last client dis
 diskbloom status .                       # never starts a scan
 diskbloom inspect . --limit 20            # largest direct children
 diskbloom search assets . --sort modified # recursive, most recently edited first
+diskbloom search .zip . --older-than 30  # combine a name with an age
 diskbloom inspect . --fresh --offset 50   # rebuild and wait for page two
 ```
 
 Each command prints one JSON object. Inspect and search wait for a finished pass; check `errors` for unreadable entries. `complete` means the pass ended, not that it was error-free. `started_at` and `modified` are Unix seconds. Folder modification times include descendants. `indexed_from` identifies the scan root. `bytes` measures allocated space. Page with `--limit` (1–500) and `--offset`; `total` counts matching entries. Sort by `size`, `name`, `modified` or `files`; prefix with `-` to reverse. Errors go to stderr as JSON with a nonzero exit code.
+
+`--older-than DAYS` looks below the current folder for items last modified **more than** that many 24-hour days ago. A matching folder includes its contents once. Inside a folder with newer edits, older items still appear individually. The map and `matched_bytes` count only matches; `current` still describes the whole folder. `modified_before` is the exclusive cutoff in Unix seconds. During a scan, files appear first; whole folders qualify only after the scan finishes without read errors in that branch. Filtering doesn't select, remove or protect anything. Review the entire collector before deleting.
 
 ## In the terminal
 
@@ -51,6 +55,12 @@ Use the mouse or press `Tab` to move from the list onto the rings. Up and down t
 | Action | Terminal | Browser |
 | --- | --- | --- |
 | Move | `↑` `↓` or `k` `j` | `↑` `↓` or `k` `j` |
+| First / last result | `gg` / `G` | `gg` / `G` |
+| Half page down / up | `Ctrl+D` / `Ctrl+U` | `Ctrl+D` / `Ctrl+U` |
+| Full screen down / up | `Ctrl+F` / `Ctrl+B` | |
+| Copy path / all collected paths | `y` / `Y` | `y` / `Y` |
+| Show in Finder or the local file manager | `o` | `o` |
+| Show in the containing folder inside Diskbloom | `p` | `p` |
 | Select a range | `v` then move, or `Shift` + `↑` `↓` | `v` then move, or `Shift` + `↑` `↓` |
 | Cancel selection | `Esc` or `v` | `Esc` or `v` |
 | Go up | `Esc` or `←` | `Esc` or `←` |
@@ -65,6 +75,8 @@ Use the mouse or press `Tab` to move from the list onto the rings. Up and down t
 | Review permanent deletion | `d` | `d` |
 | Show controls | `?` | `?` |
 | Quit | `q` | `Ctrl-C` in the serving terminal |
+
+`o` reveals the item without opening it. This uses Finder on macOS and a desktop supporting `FileManager1` on Linux. It works on the machine running Diskbloom, not across an SSH connection to a headless server. `y` uses the local Mac clipboard, the tmux paste buffer and clipboard request when in tmux, or the terminal’s OSC 52 support. In tmux, paste from the buffer with your prefix followed by `]`.
 
 Direct Kitty and Ghostty sessions draw a pixel-resolution map. In tmux, Mosh and other text terminals, Diskbloom fits colored fractional blocks to each cell. A taller pane gives the map more detail. Press `V` (Shift+v) to switch between the split view, list and map. On narrow terminals the list takes priority.
 

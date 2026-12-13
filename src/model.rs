@@ -23,11 +23,16 @@ pub struct Query {
     pub depth: usize,
     pub sort: String,
     pub search: String,
+    pub older_than: Option<u32>,
+    pub focus: Option<u32>,
+    #[serde(skip)]
+    pub as_of: u64,
 }
 
 impl Query {
     pub fn valid(&self) -> bool {
-        (1..=500).contains(&self.limit)
+        self.older_than != Some(0)
+            && (1..=500).contains(&self.limit)
             && (1..=6).contains(&self.depth)
             && self.offset <= u32::MAX as usize
             && matches!(
@@ -46,6 +51,9 @@ impl Default for Query {
             depth: 4,
             sort: "size".into(),
             search: String::new(),
+            older_than: None,
+            focus: None,
+            as_of: crate::session::unix_time(),
         }
     }
 }
@@ -56,6 +64,9 @@ pub struct View {
     pub ancestors: Vec<Entry>,
     pub items: Vec<Entry>,
     pub total: usize,
+    pub offset: usize,
+    pub modified_before: Option<u64>,
+    pub matched_bytes: Option<u64>,
     pub chart: Vec<Entry>,
     pub scanning: bool,
     pub scanned: u64,

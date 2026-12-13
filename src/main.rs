@@ -1,3 +1,4 @@
+mod desktop;
 mod model;
 mod scan;
 mod session;
@@ -21,8 +22,8 @@ use std::time::Duration;
 
 const HELP: &str = "Diskbloom — explore disk usage and reclaim space
 
-Usage: diskbloom [--fresh] [DIRECTORY]
-       diskbloom --web [--port PORT] [--fresh] [DIRECTORY]
+Usage: diskbloom [--older-than DAYS] [--fresh] [DIRECTORY]
+       diskbloom --web [--port PORT] [--older-than DAYS] [--fresh] [DIRECTORY]
        diskbloom inspect [DIRECTORY] [OPTIONS]
        diskbloom search TEXT [DIRECTORY] [OPTIONS]
        diskbloom status [DIRECTORY]
@@ -32,6 +33,7 @@ Usage: diskbloom [--fresh] [DIRECTORY]
   search          JSON: recursive name matches in this directory
   status          JSON: index freshness and coverage; never starts a scan
   index           Keep the index in memory until Ctrl-C
+  --older-than N  Find items last modified more than N days ago, recursively
   --limit N       Page size, 1–500 (default 50)
   --offset N      Skip N sorted results
   --sort FIELD    size, name, modified or files; prefix with - to reverse
@@ -42,6 +44,8 @@ Usage: diskbloom [--fresh] [DIRECTORY]
   -V, --version   Show the version
 
 Esc goes up, even above the terminal launch folder. Web and JSON stay scoped.
+gg / G go to the first / last item. Ctrl-U / Ctrl-D move half a page.
+y copies the path. o reveals the item in Finder or a local file manager.
 Select a range with v then move, or Shift+Up/Down. Esc cancels selection.
 Backspace collects, C reviews, X clears the list in review. D opens permanent
 deletion for the collector. Review paths and press Enter to confirm; Esc
@@ -104,6 +108,10 @@ fn agent(root: &Path, mode: Mode, q: Query, fresh: bool) -> io::Result<()> {
         data["total"] = view.total.into();
         data["offset"] = q.offset.into();
         data["items"] = serde_json::to_value(view.items)?;
+        if let Some(before) = view.modified_before {
+            data["modified_before"] = before.into();
+            data["matched_bytes"] = view.matched_bytes.into();
+        }
     }
     json(data)
 }
@@ -185,6 +193,16 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
                 )
             }
             Some("--fresh") if mode != Mode::Status => fresh = true,
+            Some("--older-than") if !matches!(mode, Mode::Status | Mode::Index) => {
+                let input = value()?;
+                let days = input.strip_suffix('d').unwrap_or(&input);
+                q.older_than = Some(
+                    days.parse::<u32>()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or("--older-than requires a positive whole number of days")?,
+                );
+            }
             Some("--limit") if listing => {
                 q.limit = value()?.parse().map_err(|_| "invalid limit")?
             }
@@ -240,9 +258,9 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
             }
             scan.latest().map_err(|e| e.to_string())?;
         }
-        web::serve(scan, port.unwrap_or(0))
+        web::serve(scan, port.unwrap_or(0), q.older_than)
     } else {
-        tui::run(&mut scan)
+        tui::run(&mut scan, q.older_than)
     }
     .map_err(|e| e.to_string())
 }

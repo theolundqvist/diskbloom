@@ -141,7 +141,7 @@ impl Session {
         }
     }
 
-    fn selected(&mut self, ids: Vec<u32>) -> io::Result<Vec<(Entry, Vec<u8>)>> {
+    pub(super) fn selected(&mut self, ids: Vec<u32>) -> io::Result<Vec<(Entry, Vec<u8>)>> {
         self.call::<Option<_>>(Request::Selected(ids))?
             .ok_or_else(changed)
     }

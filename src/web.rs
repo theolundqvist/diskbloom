@@ -87,6 +87,13 @@ struct BrowserView<'a> {
     view: &'a View,
     epoch: &'a str,
     refreshing: bool,
+    manager: Option<&'static str>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Item {
+    id: u32,
 }
 
 #[derive(Deserialize)]
@@ -262,7 +269,12 @@ fn handle(
     if request.method() == &Method::Post
         && matches!(
             path,
-            "/api/saved" | "/api/prepare" | "/api/confirm" | "/api/delete" | "/api/ack"
+            "/api/saved"
+                | "/api/prepare"
+                | "/api/confirm"
+                | "/api/delete"
+                | "/api/ack"
+                | "/api/reveal"
         )
     {
         if get("X-Diskbloom") != Some("1")
@@ -283,6 +295,15 @@ fn handle(
         }
         if get("X-Diskbloom-Epoch") != Some(epoch.as_str()) {
             return fail(request, 409, "Reload the explorer to use the current index");
+        }
+        if path == "/api/reveal" {
+            let Ok(item) = serde_urlencoded::from_str::<Item>(query) else {
+                return fail(request, 400, "Expected an item in this map");
+            };
+            return match scan.reveal(item.id) {
+                Ok(()) => json(request, &serde_json::json!({})),
+                Err(error) => fail(request, 422, &error.to_string()),
+            };
         }
         if matches!(scan.cleanup_status()?, Status::Running) {
             return fail(request, 423, "Cleanup already in progress");
@@ -396,7 +417,7 @@ fn handle(
                 return fail(request, 400, "Invalid query");
             };
             if !q.valid() {
-                return fail(request, 400, "Invalid page, depth or sort");
+                return fail(request, 400, "Invalid page, depth, sort or age in days");
             }
             match scan.view(&q)? {
                 Some(view) => json(
@@ -405,6 +426,7 @@ fn handle(
                         view: &view,
                         epoch,
                         refreshing: browser.refreshing,
+                        manager: crate::desktop::manager(),
                     },
                 ),
                 None => fail(request, 404, "Unknown directory"),
@@ -423,7 +445,7 @@ fn handle(
     }
 }
 
-pub fn serve(mut scan: Session, port: u16) -> io::Result<()> {
+pub fn serve(mut scan: Session, port: u16, older_than: Option<u32>) -> io::Result<()> {
     let server = Server::http((Ipv4Addr::LOCALHOST, port)).map_err(io::Error::other)?;
     let addr = server.server_addr().to_ip().unwrap();
     let hosts = [addr.to_string(), format!("localhost:{}", addr.port())];
@@ -436,8 +458,9 @@ pub fn serve(mut scan: Session, port: u16) -> io::Result<()> {
         running: false,
         refreshing: matches!(scan.status()?, State::Refreshing | State::Updated),
     };
+    let filter = older_than.map_or_else(String::new, |days| format!("?older_than={days}"));
     println!(
-        "Diskbloom  http://{addr}/#key={}  ·  Keep this link private  ·  Press Ctrl-C to stop",
+        "Diskbloom  http://{addr}/{filter}#key={}  ·  Keep this link private  ·  Press Ctrl-C to stop",
         browser.key
     );
     loop {

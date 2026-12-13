@@ -44,8 +44,9 @@ impl Chart {
         for ring in &mut self.rings {
             ring.clear();
         }
-        if view.current.bytes != 0 {
-            self.branch(&view.chart, None, TAU as f64 / view.current.bytes as f64);
+        let total = view.matched_bytes.unwrap_or(view.current.bytes);
+        if total != 0 {
+            self.branch(&view.chart, None, TAU as f64 / total as f64);
         }
     }
 

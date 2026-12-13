@@ -148,7 +148,10 @@ fn saved_paths_survive_reindex_but_not_replacement_and_clear_does_not_delete() {
     browser.request("POST", &delete, 422);
     let key = std::mem::take(&mut browser.key);
     browser.request("POST", &format!("prepare?ids={id}"), 403);
+    browser.request("POST", &format!("reveal?id={id}"), 403);
     browser.key = key;
+    browser.request("POST", "reveal?path=../outside", 400);
+    browser.request("POST", "reveal?id=4294967295", 422);
     fs::rename(&path, root.join("moved")).unwrap();
     fs::write(&path, "new file").unwrap();
     browser.request("POST", &format!("prepare?ids={id}"), 422);

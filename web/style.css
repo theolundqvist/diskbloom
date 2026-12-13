@@ -83,7 +83,7 @@ kbd, #start-delete::before { font: inherit; font-weight: 700; color: var(--mint)
 .search-box input::-webkit-search-cancel-button { display: none; }
 .search-box input::placeholder { opacity: 1; color: var(--sub); }
 #clear-search { height: 24px; width: 24px; margin-right: -3px; }
-#search:placeholder-shown ~ button { display: none; }
+#search:placeholder-shown ~ #clear-search:not(.has-filter) { display: none; }
 #help, #indicator:not(.spinner), #up:disabled { display: none; }
 #help .icon { height: 21px; width: 21px; }
 
@@ -280,6 +280,8 @@ h2 { letter-spacing: -.35px; font-size: 19px; overflow: hidden; text-overflow: e
 .dialog-body { padding: 0 25px 20px; overscroll-behavior: contain; }
 .dialog-actions { display: flex; gap: 9px; border-top: 1px solid var(--line); padding: 18px 24px; flex-wrap: wrap; }
 .dialog-actions .primary { margin-left: auto; }
+#details .dialog-actions:has(#reveal-item:not([hidden])) { display: grid; grid-template-columns: auto auto; }
+#details .dialog-actions:has(#reveal-item:not([hidden])) .action { margin: 0; white-space: normal; }
 .path { font: 13px/1.55 ui-monospace, 'SFMono-Regular', Consolas, monospace; background: var(--bg); padding: 12px 14px; border-radius: 9px; overflow-wrap: anywhere; color: #d3d9eb; white-space: pre-wrap; }
 dialog p { color: #bec6d9; font-size: 14px; line-height: 1.55; }
 dialog p + p { margin-top: 12px; }
@@ -290,6 +292,7 @@ dd { text-align: right; overflow-wrap: anywhere; }
 .keys { border-top: 1px solid var(--line); padding-top: 22px; }
 .keys dd { color: var(--muted); }
 .keys kbd { color: var(--fg); }
+#manager-key:empty, #manager-key:empty + dd { display: none; }
 #summary { padding: 0 25px 15px; font-weight: 500; color: var(--mint); }
 #collection { width: min(600px, calc(100vw - 32px)); }
 #delete-list { margin-left: auto; }
@@ -409,7 +412,10 @@ dd { text-align: right; overflow-wrap: anywhere; }
   #countdown { grid-area: 1 / 2; }
 }
 @media (max-width: 560px) {
-  .disk-name { display: none; }
+  .disk-name, .current-folder { display: none; }
+  #heading { white-space: normal; text-wrap: balance; }
+  .keys { grid-template-columns: minmax(0, 1fr) minmax(0, .8fr); }
+  .keys kbd { white-space: nowrap; }
   #breadcrumbs { gap: 0; }
   .picker { gap: 3px; }
   .detail-heading { gap: 4px; }
