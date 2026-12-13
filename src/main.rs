@@ -8,6 +8,7 @@ mod web;
 mod tests;
 
 use model::Query;
+use scan::cleanup;
 use serde_json::Value;
 use session::{Session, State};
 use std::env;
@@ -18,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-const HELP: &str = "Diskbloom — explore allocated disk usage without modifying files
+const HELP: &str = "Diskbloom — explore disk usage and reclaim space
 
 Usage: diskbloom [--fresh] [DIRECTORY]
        diskbloom --web [--port PORT] [--fresh] [DIRECTORY]
@@ -40,6 +41,9 @@ Usage: diskbloom [--fresh] [DIRECTORY]
   -h, --help      Show this help
   -V, --version   Show the version
 
+Backspace collects, C reviews, X clears the list in review. D opens permanent
+deletion for the collector. Review paths, type DELETE and press Enter; Esc
+cancels the five-second countdown. JSON commands never delete files.
 The default directory is the current folder. Use -- before a literal directory name.
 Inspect and search wait for a complete index. Times are Unix seconds unless marked ms.";
 

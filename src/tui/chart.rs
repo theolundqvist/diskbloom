@@ -223,7 +223,6 @@ struct Drawing<'a> {
     active: Option<Slot>,
     gap: f32,
     aa: f32,
-    powerline: bool,
 }
 
 impl Drawing<'_> {
@@ -248,7 +247,11 @@ impl Drawing<'_> {
         if let Some(active) = self.active {
             let focus = self.chart.get(active);
             if active == slot {
-                let rim = ((self.gap * 1.35 - edge) / self.aa + 0.5).clamp(0.0, 1.0);
+                let rim = if g.pixel_scale > 0.0 {
+                    ((self.gap * 1.35 - edge) / self.aa + 0.5).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 color = color.mix(INK, 0.23 + rim * 0.77);
                 strength = 1.0;
             } else if seg.start <= focus.start && seg.end >= focus.end {
@@ -266,7 +269,6 @@ impl Drawing<'_> {
         let mut rows = [[0i32; 3]; 8];
         let mut cols = [[0i32; 3]; 8];
         let mut corners = [[0i32; 3]; 4];
-        let mut diagonals = [[0i32; 3]; 2];
         for (i, row) in rows.iter_mut().enumerate() {
             let py = y + (i as f32 - 3.5) * self.geometry.aspect / 8.0;
             for (j, col) in cols.iter_mut().enumerate() {
@@ -276,10 +278,6 @@ impl Drawing<'_> {
                     row[k] += i32::from(v);
                     col[k] += i32::from(v);
                     corner[k] += i32::from(v);
-                    if self.powerline {
-                        diagonals[0][k] += i32::from(v) * (i > j) as i32;
-                        diagonals[1][k] += i32::from(v) * (i + j < 7) as i32;
-                    }
                 }
             }
         }
@@ -319,18 +317,9 @@ impl Drawing<'_> {
             fit(['▏', '▎', '▍', '▌', '▋', '▊', '▉'][i], left, n);
             fit(['▁', '▂', '▃', '▄', '▅', '▆', '▇'][i], bottom, n);
         }
-        if self.powerline {
-            fit('\u{e0b8}', diagonals[0], 28);
-            fit('\u{e0bc}', diagonals[1], 28);
-        }
         for (ch, color) in ['▘', '▝', '▖', '▗'].into_iter().zip(corners) {
             fit(ch, color, 16);
         }
-        fit(
-            '▚',
-            std::array::from_fn(|k| corners[0][k] + corners[3][k]),
-            32,
-        );
         best
     }
 
@@ -429,12 +418,12 @@ impl Renderer {
             let gap = if pixels {
                 0.125
             } else {
-                0.16_f32.min(geometry.band * 0.065)
+                0.12_f32.min(geometry.band * 0.055)
             };
             let aa = if pixels {
                 1.0 / geometry.pixel_scale
             } else {
-                0.52
+                0.86
             };
             let drawing = Drawing {
                 chart,
@@ -442,8 +431,6 @@ impl Renderer {
                 active,
                 gap,
                 aa,
-                powerline: !pixels
-                    && std::env::var_os("DISKBLOOM_POWERLINE").is_some_and(|v| v == "1"),
             };
             if pixels {
                 drawing.image(out)?;

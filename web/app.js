@@ -80,12 +80,33 @@ function announce(message) {
   }, 2250);
 }
 
-async function api(route, args, signal) {
+let restarting = false;
+function restart(message) {
+  if (restarting) return;
+  restarting = true;
+  stopLoading();
+  cancelDelete();
+  if (message && !sessionStorage.getItem('diskbloom-report')) sessionStorage.setItem('diskbloom-report', message);
+  location.reload();
+}
+
+async function api(route, args, { signal, post, revision, clear, epoch = view?.epoch } = {}) {
+  const headers = { 'X-Diskbloom': '1' };
+  if (epoch) headers['X-Diskbloom-Epoch'] = epoch;
+  if (revision) {
+    headers['X-Diskbloom-Writer'] = writer;
+    headers['X-Diskbloom-Revision'] = String(revision);
+    if (!clear) headers['X-Diskbloom-Preserve-Pending'] = '1';
+  }
+  if (post) headers['X-Diskbloom-Key'] = deleteKey;
   const response = await fetch(`/api/${route}?${new URLSearchParams(args)}`, {
-    headers: { 'X-Diskbloom': '1' }, cache: 'no-store', signal,
+    method: post ? 'POST' : 'GET', headers, cache: 'no-store', signal, keepalive: !!revision,
   });
-  if (!response.ok) throw new Error(`Could not load ${route} (${response.status})`);
-  return response.json();
+  if (response.status === 409) restart(await response.text());
+  if (!response.ok) throw new Error(restarting ? 'Reloading the index' : await response.text());
+  const data = await response.json();
+  if (epoch && data.epoch && data.epoch !== epoch) restart();
+  return data;
 }
 
 // A wedge uses the current folder's byte scale at every depth. Its children
@@ -605,7 +626,15 @@ function syncControls() {
 const historyEntries = [{ query }];
 let position = 0;
 const session = Date.now();
-history.replaceState({ session, position }, '');
+function readKey() {
+  const key = new URLSearchParams(location.hash.slice(1)).get('key');
+  history.replaceState({ session, position }, '', location.pathname);
+  if (key) sessionStorage.setItem('diskbloom-key', key);
+  return sessionStorage.getItem('diskbloom-key');
+}
+const deleteKey = readKey();
+window.addEventListener('hashchange', () => { if (readKey() !== deleteKey) restart(); });
+window.addEventListener('pageshow', event => { if (event.persisted) restart(); });
 
 function remember() {
   historyEntries[position] = { query, id: selected?.id, top: $('items').scrollTop };
@@ -626,6 +655,7 @@ function goUp() {
 }
 
 window.addEventListener('popstate', event => {
+  cancelDelete();
   if (event.state?.session !== session) return;
   remember();
   position = event.state.position;
@@ -647,19 +677,21 @@ async function load(options = {}) {
   syncControls();
   $('connection').hidden = true;
   $('items').setAttribute('aria-busy', 'true');
-  let data;
+  let data, saved;
   try {
-    data = await api('view', query, controller.signal);
+    data = await api('view', query, { signal: controller.signal });
+    if (!view) saved = await api('saved', {}, { signal: controller.signal, epoch: data.epoch });
   } catch (error) {
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || restarting) return;
     $('loading').hidden = true;
     $('items').removeAttribute('aria-busy');
-    $('problem').textContent = 'Cannot reach the scan. Make sure Diskbloom is still running.';
+    $('problem').textContent = data ? `Cannot load the collector: ${error.message}` :
+      'Cannot reach the scan. Make sure Diskbloom is still running.';
     $('connection').hidden = false;
     $('retry').onclick = () => load(options);
     return;
   }
-  if (controller.signal.aborted) return;
+  if (controller.signal.aborted || restarting) return;
   if (options.reveal && !query.search && !data.items.some(item => item.id === options.id)) {
     query = { ...query, search: options.reveal };
     return load(options);
@@ -689,7 +721,8 @@ async function load(options = {}) {
   if (options.navigate && compact.matches) window.scrollTo({ top: 0, behavior: 'instant' });
   if (options.keyboard || options.reveal || (oldFocus && !compact.matches)) focusRow();
   if (compact.matches && (options.page || (options.keyboard && !activeRow))) $('heading').scrollIntoView();
-  if (previous?.scanning && collected.length && !collectRequest) syncCollection();
+  if (saved) applyCollection(saved);
+  else if (previous.scanning) refreshCollection(!data.scanning);
   if (data.scanning) pollTimer = setTimeout(() => load({ keep: true, poll: true }), 850);
 }
 
@@ -854,8 +887,9 @@ async function copyPaths(items) {
   }
 }
 
-let collected = [], wanted = new Set(), collectRequest;
-const collectedIds = new Set(), folderPrefixes = [];
+const writer = crypto.randomUUID();
+const writes = new Set(), collectedIds = new Set(), folderPrefixes = [];
+let collected = [], revision = 0, collectionRead, restoreNeeded = false, retrySave;
 function contains(entry) {
   return folderPrefixes.some(prefix => entry.path.startsWith(prefix));
 }
@@ -874,41 +908,83 @@ function updateCollectButton(button, entry) {
 }
 
 function toggle(entry) {
-  if (wanted.has(entry.id)) wanted.delete(entry.id);
-  else {
-    if (contains(entry)) return announce('Already included in a collected folder');
-    if (wanted.size === 500) return announce('The collector holds up to 500 items');
-    wanted.add(entry.id);
+  if (collectedIds.has(entry.id)) {
+    saveCollection(collected.filter(item => item.id !== entry.id));
+    return;
   }
-  syncCollection();
+  if (contains(entry)) return announce('Already included in a collected folder');
+  const prefix = `${entry.path}/`;
+  const next = entry.dir ? collected.filter(item => entry.id && !item.path.startsWith(prefix)) : collected.slice();
+  if (next.length >= 500) return announce('The collector holds up to 500 items');
+  next.push(entry);
+  saveCollection(next);
 }
 
-async function syncCollection() {
-  collectRequest?.abort();
+function ids() {
+  return collected.map(entry => entry.id).join(',');
+}
+
+function saveCollection(next, clear = false) {
+  if (restarting || deletion) return;
+  if (!deleteKey) return report($('delete-hint').textContent);
+  collectionRead?.abort();
+  retrySave = null;
+  applyCollection(next);
+  const change = ++revision;
+  const request = api('saved', { ids: ids() }, { post: true, revision: change, clear })
+    .then(entries => {
+      if (change === revision && !restarting) applyCollection(entries);
+    })
+    .catch(error => {
+      if (change !== revision || restarting) return;
+      retrySave = () => saveCollection(collected, clear);
+      cancelDelete();
+      $('collected-size').textContent = 'Not saved';
+      updateDeleteButtons();
+      report(`Collector not saved: ${error.message}`, retrySave);
+    })
+    .finally(() => {
+      writes.delete(request);
+      if (!writes.size && restoreNeeded) refreshCollection(true);
+    });
+  writes.add(request);
+}
+
+async function refreshCollection(restore) {
+  restoreNeeded ||= restore;
+  if (writes.size || deletion || retrySave || restarting || (!restoreNeeded && !collected.length)) return;
+  collectionRead?.abort();
   const controller = new AbortController();
-  collectRequest = controller;
+  collectionRead = controller;
   try {
-    const result = wanted.size ? await api('collect', { ids: [...wanted].join(',') }, controller.signal) : [];
-    if (controller.signal.aborted) return;
-    collected = result;
-    collectedIds.clear();
-    folderPrefixes.length = 0;
-    for (const entry of result) {
-      collectedIds.add(entry.id);
-      if (entry.dir) folderPrefixes.push(entry.id ? `${entry.path}/` : '');
+    const entries = restoreNeeded ? await api('saved', {}, { signal: controller.signal }) :
+      await api('collect', { ids: ids() }, { signal: controller.signal });
+    if (controller.signal.aborted || restarting) return;
+    restoreNeeded = false;
+    applyCollection(entries);
+  } catch (error) {
+    if (!controller.signal.aborted && restoreNeeded && !restarting) {
+      report(`Could not restore the collector: ${error.message}`, () => refreshCollection(true));
     }
-  } catch {
-    if (controller.signal.aborted) return;
-    announce('Could not update the collector. Try again.');
   }
-  wanted = new Set(collectedIds);
-  collectRequest = null;
+}
+
+function applyCollection(entries) {
+  collected = entries;
+  collectedIds.clear();
+  folderPrefixes.length = 0;
+  for (const entry of entries) {
+    collectedIds.add(entry.id);
+    if (entry.dir) folderPrefixes.push(entry.id ? `${entry.path}/` : '');
+  }
   const total = collected.reduce((sum, entry) => sum + entry.bytes, 0);
+  $('review').disabled = false;
+  updateDeleteButtons();
   $('review').classList.toggle('has-items', !!collected.length);
   $('collected-count').hidden = !collected.length;
   $('collected-count').textContent = number.format(collected.length);
   $('collected-size').textContent = collected.length ? size(total) : 'Empty';
-  $('collected-size').title = count(total, 'byte');
+  $('collected-size').title = `${count(total, 'byte')} selected`;
   for (const entry of view.items) updateCollectButton(rows.get(entry.id).querySelector('.collect'), entry);
   updateCollectButton($('collect'), selected);
   if ($('details').open) updateCollectButton($('collect-item'), inspected);
@@ -917,12 +993,12 @@ async function syncCollection() {
 
 function renderCollection() {
   const total = collected.reduce((sum, entry) => sum + entry.bytes, 0);
-  $('summary').textContent = `${count(collected.length, 'item')} · ${size(total)}`;
+  $('summary').textContent = `${count(collected.length, 'item')} · ${size(total)} selected`;
   $('summary').title = count(total, 'byte');
   const list = $('collected');
   const focus = [...list.children].indexOf(document.activeElement.closest('.chosen'));
   list.replaceChildren();
-  if (!collected.length) list.append(el('p', '', 'Backspace adds the selected item.'));
+  if (!collected.length) list.append(el('p', '', 'Close this list and press Backspace or tap + to collect an item.'));
   for (const entry of collected) {
     const row = el('div', 'chosen');
     const open = el('button', 'open');
@@ -940,7 +1016,8 @@ function renderCollection() {
     list.append(row);
   }
   if (focus !== -1) (list.children[Math.min(focus, collected.length - 1)]?.querySelector('.open') || $('collection').querySelector('.close')).focus();
-  $('clear').disabled = $('copy-all').disabled = !collected.length;
+  $('copy-all').disabled = !collected.length;
+  $('clear').disabled = !collected.length || !deleteKey;
 }
 
 $('review').onclick = () => {
@@ -949,16 +1026,137 @@ $('review').onclick = () => {
   $('collected').querySelector('.open')?.focus();
 };
 $('clear').onclick = () => {
-  wanted.clear();
-  syncCollection();
+  saveCollection([], true);
+  announce('List cleared · files stay on disk');
 };
 $('copy-all').onclick = () => copyPaths(collected);
+
+function report(message, retry) {
+  $('report-message').textContent = message;
+  $('report-actions').hidden = !retry;
+  $('report-retry').onclick = retry ? () => {
+    $('report').close();
+    retry();
+  } : null;
+  if (!$('report').open) $('report').showModal();
+}
+
+let deletion;
+function updateDeleteButtons() {
+  $('delete').hidden = !collected.length;
+  $('delete-hint').hidden = !!deleteKey;
+  $('retry-save').hidden = !retrySave;
+  $('retry-save').onclick = retrySave;
+  for (const button of [$('delete'), $('delete-list')]) {
+    button.disabled = !collected.length || !deleteKey || !!retrySave;
+    button.title = !deleteKey ? $('delete-hint').textContent :
+      retrySave ? 'Save the collector before deleting' : 'Review for permanent deletion (D)';
+  }
+}
+
+function cancelDelete() {
+  if (!deletion || deletion.executing) return;
+  clearTimeout(deletion.timer);
+  deletion.controller.abort();
+  deletion = null;
+  $('delete-phrase').value = '';
+  $('delete-dialog').close();
+  if (restoreNeeded) refreshCollection(true);
+}
+
+async function beginDelete() {
+  if (deletion || restarting || !collected.length) return;
+  if (!deleteKey) return report($('delete-hint').textContent);
+  if (retrySave) return report('Save the collector before deleting.', retrySave);
+  collectionRead?.abort();
+  const task = { controller: new AbortController() };
+  deletion = task;
+  const phrase = $('delete-phrase');
+  phrase.value = '';
+  phrase.disabled = true;
+  $('delete-prompt').hidden = false;
+  $('countdown').hidden = true;
+  $('start-delete').hidden = false;
+  $('start-delete').disabled = true;
+  $('cancel-delete').disabled = false;
+  $('delete-summary').textContent = 'Checking the collector…';
+  $('delete-paths').replaceChildren();
+  $('delete-dialog').showModal();
+  await Promise.all(writes);
+  if (deletion !== task) return;
+  if (!collected.length) return cancelDelete();
+  const total = collected.reduce((sum, entry) => sum + entry.bytes, 0);
+  $('delete-summary').textContent = `${count(collected.length, 'item')} · ${size(total)} selected`;
+  $('delete-paths').replaceChildren(...collected.map(entry => el('li', 'path', entry.path)));
+  try {
+    const plan = await api('prepare', { ids: ids() }, { post: true, signal: task.controller.signal });
+    if (deletion !== task) return;
+    task.ticket = plan.ticket;
+    phrase.disabled = false;
+    phrase.focus();
+  } catch (error) {
+    if (deletion !== task) return;
+    cancelDelete();
+    report(`Cannot delete: ${error.message}`);
+  }
+}
+
+async function countdown(task) {
+  if (deletion !== task) return;
+  const remaining = task.deadline - performance.now();
+  if (remaining > 0) {
+    const seconds = Math.ceil(remaining / 1000);
+    $('countdown').textContent = `Deleting in ${seconds}s…`;
+    task.timer = setTimeout(() => countdown(task), remaining - (seconds - 1) * 1000);
+    return;
+  }
+  task.executing = true;
+  $('cancel-delete').disabled = true;
+  $('countdown').textContent = 'Deleting…';
+  stopLoading();
+  try {
+    const result = await api('delete', { ticket: task.ticket, confirm: task.confirm }, { post: true });
+    restart(result.message);
+  } catch (error) {
+    if (restarting) return;
+    task.executing = false;
+    cancelDelete();
+    report(`Could not confirm deletion: ${error.message}`);
+    load({ keep: true });
+  }
+}
+
+$('delete').onclick = $('delete-list').onclick = beginDelete;
+$('delete-phrase').oninput = event => {
+  $('start-delete').disabled = event.target.value !== 'DELETE';
+};
+$('delete-form').onsubmit = event => {
+  event.preventDefault();
+  if (!deletion?.ticket || deletion.deadline || $('delete-phrase').value !== 'DELETE') return;
+  $('delete-prompt').hidden = true;
+  $('start-delete').hidden = true;
+  $('countdown').hidden = false;
+  $('cancel-delete').focus();
+  deletion.confirm = $('delete-phrase').value;
+  deletion.deadline = performance.now() + 5000;
+  countdown(deletion);
+};
+$('delete-dialog').oncancel = event => {
+  event.preventDefault();
+  cancelDelete();
+};
+window.addEventListener('pagehide', cancelDelete);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && deletion?.deadline) cancelDelete();
+});
+
 for (const dialog of document.querySelectorAll('dialog')) {
-  dialog.querySelector('.close').onclick = () => dialog.close();
+  const close = dialog === $('delete-dialog') ? cancelDelete : () => dialog.close();
+  dialog.querySelector('.close').onclick = close;
   dialog.addEventListener('click', event => {
     if (event.target !== dialog) return;
     const r = dialog.getBoundingClientRect();
-    if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) dialog.close();
+    if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) close();
   });
 }
 
@@ -966,14 +1164,26 @@ window.addEventListener('keydown', event => {
   if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
   const key = event.key;
   const target = event.target;
+  if (key === ' ' && !target.matches('input, textarea, select, [contenteditable]')) {
+    event.preventDefault();
+    return;
+  }
   if (document.querySelector('dialog[open]')) {
-    if (key !== 'Backspace' || target.matches('input, textarea, [contenteditable]')) return;
-    if (target.closest('#details')) {
-      if (!wanted.has(inspected.id)) toggle(inspected);
-    } else if (target.closest('#collection')) {
+    if (target.matches('input, textarea, [contenteditable]')) return;
+    if (target.closest('#collection')) {
       const row = target.closest('.chosen');
-      if (row && !event.repeat) row.querySelector('.icon-button').click();
-    }
+      if (key.toLowerCase() === 'd' && !event.repeat) beginDelete();
+      else if (key.toLowerCase() === 'x' && !event.repeat) $('clear').click();
+      else if (key === 'Backspace') {
+        if (row && !event.repeat) row.querySelector('.icon-button').click();
+      } else if (key === 'ArrowDown' || key === 'j') {
+        (row ? row.nextElementSibling : $('collected').firstElementChild)?.querySelector('.open')?.focus();
+      } else if (key === 'ArrowUp' || key === 'k') {
+        (row ? row.previousElementSibling : $('collected').lastElementChild)?.querySelector('.open')?.focus();
+      } else return;
+    } else if (key === 'Backspace') {
+      if (target.closest('#details') && !collectedIds.has(inspected.id)) toggle(inspected);
+    } else return;
     event.preventDefault();
     return;
   }
@@ -989,7 +1199,7 @@ window.addEventListener('keydown', event => {
     return;
   }
   if (target.tagName === 'SELECT') return;
-  if (target.closest('button') && (key === 'Enter' || (key === ' ' && !target.closest('.entry')))) return;
+  if (target.closest('button') && key === 'Enter') return;
   if (key === '/') {
     $('search').focus();
     $('search').select();
@@ -1005,13 +1215,19 @@ window.addEventListener('keydown', event => {
   else if (key === '+' || key === '=') depth(query.depth + 1);
   else if (key === '-') depth(query.depth - 1);
   else if (key === 'Backspace') {
-    if (selected && !wanted.has(selected.id)) toggle(selected);
+    if (selected && !collectedIds.has(selected.id)) toggle(selected);
   }
-  else if (key.toLowerCase() === 'c') $('review').click();
+  else if (key.toLowerCase() === 'c' && !event.repeat) $('review').click();
+  else if (key.toLowerCase() === 'd' && !event.repeat) beginDelete();
   else if (key.toLowerCase() === 'i') details(selected);
   else return;
   event.preventDefault();
 });
 
 $('toast').hidden = true;
+const message = sessionStorage.getItem('diskbloom-report');
+if (message) {
+  report(message);
+  $('report').addEventListener('close', () => sessionStorage.removeItem('diskbloom-report'), { once: true });
+}
 load();

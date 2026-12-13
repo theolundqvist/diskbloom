@@ -1,3 +1,5 @@
+mod collector;
+
 use crate::model::{Entry, Query, View};
 use crate::scan::{Scan, identity};
 use serde::de::DeserializeOwned;
@@ -24,9 +26,13 @@ enum Request {
     Open {
         relative: Vec<u8>,
         identity: (u64, u64),
+        #[serde(default)]
+        exact: bool,
     },
     View(Query),
     Collect(Vec<u32>),
+    Selected(Vec<u32>),
+    Resolve(Vec<Vec<u8>>),
     Refresh,
     Status,
     Latest,
@@ -79,9 +85,72 @@ fn endpoint(dir: &Path, root: &Path, id: (u64, u64)) -> PathBuf {
     dir.join(format!("{:016x}.sock", key.finish()))
 }
 
-pub struct Session(BufReader<UnixStream>);
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Opened {
+    Exact,
+    Legacy(bool),
+}
+
+fn rpc<T: DeserializeOwned>(input: &mut BufReader<UnixStream>, req: Request) -> io::Result<T> {
+    send(input.get_mut(), &req)?;
+    receive::<Result<T, String>>(input)?.map_err(io::Error::other)
+}
+
+struct Renewal {
+    input: BufReader<UnixStream>,
+    started: bool,
+}
+
+pub struct Session {
+    input: BufReader<UnixStream>,
+    root: PathBuf,
+    identity: (u64, u64),
+    relative: Vec<u8>,
+    exact: bool,
+    pending: Option<Vec<collector::Mark>>,
+    shown: std::collections::HashMap<u32, crate::scan::Stamp>,
+    renewal: Option<Renewal>,
+}
 
 impl Session {
+    fn connect(
+        stream: UnixStream,
+        root: &Path,
+        worker: &Path,
+        identity: (u64, u64),
+    ) -> io::Result<Option<Self>> {
+        let mut input = BufReader::new(stream);
+        let relative = root.strip_prefix(worker).unwrap().as_os_str().as_bytes();
+        let opened = rpc(
+            &mut input,
+            Request::Open {
+                relative: relative.to_vec(),
+                identity,
+                exact: true,
+            },
+        )?;
+        let exact = match opened {
+            Opened::Legacy(false) => return Ok(None),
+            Opened::Legacy(true) => false,
+            Opened::Exact => true,
+        };
+        Ok(Some(Self {
+            input,
+            root: root.to_owned(),
+            identity,
+            relative: relative.to_vec(),
+            exact,
+            pending: None,
+            shown: Default::default(),
+            renewal: None,
+        }))
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn open(root: &Path, start: bool, fresh: bool) -> io::Result<Option<Self>> {
         let dir = private_dir()?;
         let lock = File::open(&dir)?;
@@ -105,17 +174,7 @@ impl Session {
                 }
                 Err(e) => return Err(e),
             };
-            let mut session = Self(BufReader::new(stream));
-            let relative = root
-                .strip_prefix(path)
-                .unwrap()
-                .as_os_str()
-                .as_bytes()
-                .to_vec();
-            if session.call::<bool>(Request::Open {
-                relative,
-                identity: id,
-            })? {
+            if let Some(mut session) = Self::connect(stream, root, path, id)? {
                 drop(lock);
                 if fresh {
                     session.refresh()?;
@@ -147,19 +206,13 @@ impl Session {
         }
         command.spawn()?;
         drop(lock);
-        let mut session = Self(BufReader::new(stream));
-        if !session.call::<bool>(Request::Open {
-            relative: vec![],
-            identity: id,
-        })? {
-            return Err(io::Error::other("directory changed while opening index"));
-        }
+        let session = Self::connect(stream, root, root, id)?
+            .ok_or_else(|| io::Error::other("directory changed while opening index"))?;
         Ok(Some(session))
     }
 
     fn call<T: DeserializeOwned>(&mut self, req: Request) -> io::Result<T> {
-        send(self.0.get_mut(), &req)?;
-        receive::<Result<T, String>>(&mut self.0)?.map_err(io::Error::other)
+        rpc(&mut self.input, req)
     }
 
     pub fn view(&mut self, query: &Query) -> io::Result<Option<View>> {
@@ -170,16 +223,65 @@ impl Session {
         self.call(Request::Collect(ids))
     }
 
+    pub fn refresh_after_delete(&mut self) -> io::Result<()> {
+        if self.status()? == State::Ready {
+            self.refresh()?;
+            return Ok(());
+        }
+        // Chase an earlier refresh on another connection without changing visible IDs.
+        let peer = self.input.get_ref().peer_addr()?;
+        let socket = peer
+            .as_pathname()
+            .ok_or_else(|| io::Error::other("missing index socket"))?;
+        let mut input = BufReader::new(UnixStream::connect(socket)?);
+        if !rpc::<bool>(
+            &mut input,
+            Request::Open {
+                relative: self.relative.clone(),
+                identity: self.identity,
+                exact: false,
+            },
+        )? {
+            return Err(io::Error::other("folder no longer indexed"));
+        }
+        self.renewal = Some(Renewal {
+            input,
+            started: false,
+        });
+        self.status()?;
+        Ok(())
+    }
+
+    fn state(&mut self, req: Request) -> io::Result<State> {
+        if let Some(renewal) = &mut self.renewal {
+            if rpc::<State>(&mut renewal.input, Request::Latest)? != State::Ready {
+                return Ok(State::Refreshing);
+            }
+            if !renewal.started {
+                rpc::<State>(&mut renewal.input, Request::Refresh)?;
+                renewal.started = true;
+                return Ok(State::Refreshing);
+            }
+            self.renewal = None;
+        }
+        self.call(req)
+    }
+
     pub fn refresh(&mut self) -> io::Result<State> {
-        self.call(Request::Refresh)
+        self.state(Request::Refresh)
     }
 
     pub fn status(&mut self) -> io::Result<State> {
-        self.call(Request::Status)
+        self.state(Request::Status)
     }
 
     pub fn latest(&mut self) -> io::Result<State> {
-        self.call(Request::Latest)
+        let state = self.state(Request::Latest)?;
+        if state != State::Scanning {
+            self.pending = None;
+            self.shown.clear();
+        }
+        Ok(state)
     }
 }
 
@@ -226,7 +328,12 @@ fn reply<T: Serialize>(stream: &mut UnixStream, result: io::Result<T>) -> io::Re
 
 fn serve(stream: UnixStream, shared: &Mutex<Store>) -> io::Result<()> {
     let mut input = BufReader::new(stream);
-    let Request::Open { relative, identity } = receive(&mut input)? else {
+    let Request::Open {
+        relative,
+        identity,
+        exact,
+    } = receive(&mut input)?
+    else {
         return Err(io::Error::other("missing index scope"));
     };
     let mut scan = {
@@ -237,7 +344,14 @@ fn serve(stream: UnixStream, shared: &Mutex<Store>) -> io::Result<()> {
     let Some(mut scope) = scan.scope(&relative, identity) else {
         return reply(input.get_mut(), Ok(false));
     };
-    reply(input.get_mut(), Ok(true))?;
+    reply(
+        input.get_mut(),
+        Ok(if exact {
+            Opened::Exact
+        } else {
+            Opened::Legacy(true)
+        }),
+    )?;
     loop {
         let req = receive(&mut input)?;
         let out = input.get_mut();
@@ -248,6 +362,8 @@ fn serve(stream: UnixStream, shared: &Mutex<Store>) -> io::Result<()> {
                 reply(out, Ok(view))?;
             }
             Request::Collect(mut ids) => reply(out, Ok(scan.scoped_collect(scope, &mut ids)))?,
+            Request::Selected(ids) => reply(out, Ok(scan.selected(scope, ids)))?,
+            Request::Resolve(paths) => reply(out, Ok(scan.resolve(scope, &paths)))?,
             Request::Status | Request::Refresh | Request::Latest => {
                 let state = (|| {
                     let mut store = shared.lock().unwrap();

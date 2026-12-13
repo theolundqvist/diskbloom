@@ -1,3 +1,4 @@
+pub(crate) mod cleanup;
 mod os;
 mod query;
 mod walk;
@@ -32,9 +33,38 @@ struct Shared {
 pub fn identity(path: &Path) -> io::Result<(u64, u64)> {
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     let meta = os::stat(libc::AT_FDCWD, &path)?;
+    Ok(index_identity(&meta))
+}
+
+fn index_identity(meta: &os::Metadata) -> (u64, u64) {
     let mut hash = DefaultHasher::new();
     meta.mount.hash(&mut hash);
-    Ok((hash.finish(), meta.inode))
+    (hash.finish(), meta.inode)
+}
+
+pub(crate) use os::Stamp;
+
+pub(crate) struct CheckedRoot {
+    fd: std::os::fd::OwnedFd,
+    mount: os::Mount,
+}
+
+impl CheckedRoot {
+    pub fn open(path: &Path, identity: (u64, u64)) -> io::Result<Self> {
+        let fd = os::open_root(path)?;
+        let meta = os::metadata(&fd)?;
+        if index_identity(&meta) != identity {
+            return Err(io::Error::other("scan root replaced; reopen Diskbloom"));
+        }
+        Ok(Self {
+            fd,
+            mount: meta.mount,
+        })
+    }
+
+    pub fn stamp(&self, relative: &[u8]) -> io::Result<Stamp> {
+        os::stamp(&self.fd, self.mount, relative)
+    }
 }
 
 impl Scan {
@@ -84,16 +114,46 @@ impl Scan {
             return None;
         }
         let index = self.shared.index.read().unwrap();
-        let mut id = 0;
-        if !relative.is_empty() {
-            for name in relative.split(|c| *c == b'/') {
-                id = index
-                    .folder(id)?
-                    .children()
-                    .find(|&child| index.name(child) == name)?;
-            }
-        }
+        let id = index.lookup(0, relative)?;
         (index.folder(id)?.inode == identity.1).then_some(id)
+    }
+
+    pub fn resolve(&self, scope: u32, paths: &[Vec<u8>]) -> Vec<Option<u32>> {
+        let index = self.shared.index.read().unwrap().clone();
+        paths
+            .iter()
+            .map(|path| {
+                index
+                    .lookup(scope, path)
+                    .map(|id| if id == scope { 0 } else { id })
+            })
+            .collect()
+    }
+
+    pub fn selected(&self, scope: u32, mut ids: Vec<u32>) -> Option<Vec<(Entry, Vec<u8>)>> {
+        let index = self.shared.index.read().unwrap();
+        if ids
+            .iter()
+            .any(|&id| id != 0 && (id == scope || !index.under(id, scope)))
+        {
+            return None;
+        }
+        drop(index);
+        let entries = self.scoped_collect(scope, &mut ids);
+        let index = self.shared.index.read().unwrap();
+        let mut items = Vec::with_capacity(entries.len());
+        let mut names = Vec::new();
+        for entry in entries {
+            names.clear();
+            let mut id = entry.id;
+            while id != 0 && id != scope {
+                names.push(index.name(id));
+                id = index.node(id).parent;
+            }
+            names.reverse();
+            items.push((entry, names.join(&b'/')));
+        }
+        Some(items)
     }
 
     pub fn scoped_view(&self, scope: u32, q: &mut Query) -> Option<View> {
@@ -279,6 +339,18 @@ impl Folder {
 }
 
 impl Index {
+    fn lookup(&self, mut id: u32, relative: &[u8]) -> Option<u32> {
+        if !relative.is_empty() {
+            for name in relative.split(|c| *c == b'/') {
+                id = self
+                    .folder(id)?
+                    .children()
+                    .find(|&child| self.name(child) == name)?;
+            }
+        }
+        Some(id)
+    }
+
     fn under(&self, mut id: u32, scope: u32) -> bool {
         if id >= self.len {
             return false;
@@ -402,7 +474,7 @@ impl Index {
     }
 }
 
-fn display(bytes: &[u8]) -> String {
+pub(crate) fn display(bytes: &[u8]) -> String {
     let mut name = String::with_capacity(bytes.len());
     append_display(&mut name, bytes);
     name

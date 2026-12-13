@@ -1,0 +1,171 @@
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+use std::{fs, thread};
+use tempfile::tempdir;
+
+struct Browser {
+    process: Child,
+    addr: String,
+    key: String,
+    epoch: String,
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl Browser {
+    fn open(root: &Path) -> Self {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_diskbloom"))
+            .env("XDG_STATE_HOME", root.parent().unwrap().join("state"))
+            .args(["--web", "--fresh"])
+            .arg(root)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(process.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let url = line.split_whitespace().nth(1).unwrap();
+        let (addr, key) = url
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once("/#key=")
+            .unwrap();
+        let mut browser = Self {
+            process,
+            addr: addr.to_owned(),
+            key: key.to_owned(),
+            epoch: String::new(),
+        };
+        let view = browser.completed_view();
+        browser.epoch = view["epoch"].as_str().unwrap().to_owned();
+        browser
+    }
+
+    fn completed_view(&self) -> Value {
+        for _ in 0..200 {
+            let view = self.request("GET", "view", 200);
+            if view["scanning"] == false {
+                return view;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("temporary folder scan did not finish");
+    }
+
+    fn request(&self, method: &str, path: &str, status: u16) -> Value {
+        let mut socket = TcpStream::connect(&self.addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(socket, "{method} /api/{path} HTTP/1.1\r\nHost: {0}\r\nOrigin: http://{0}\r\nX-Diskbloom: 1\r\nX-Diskbloom-Key: {1}\r\nX-Diskbloom-Epoch: {2}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", self.addr, self.key, self.epoch).unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            head.split_whitespace().nth(1).unwrap(),
+            status.to_string(),
+            "{body}"
+        );
+        if status == 200 {
+            serde_json::from_str(body).unwrap()
+        } else {
+            Value::Null
+        }
+    }
+
+    fn save(&self, name: &str) -> u64 {
+        let view = self.completed_view();
+        let entry = view["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == name)
+            .unwrap();
+        let id = entry["id"].as_u64().unwrap();
+        assert_eq!(
+            self.request("POST", &format!("saved?ids={id}"), 200)[0]["name"],
+            name
+        );
+        id
+    }
+
+    fn confirm_path(&self, id: u64) -> String {
+        let ticket = self.request("POST", &format!("prepare?ids={id}"), 200);
+        format!(
+            "delete?ticket={}&confirm=DELETE",
+            ticket["ticket"].as_str().unwrap()
+        )
+    }
+}
+
+#[test]
+fn saved_paths_survive_reindex_but_not_replacement_and_clear_does_not_delete() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("work");
+    fs::create_dir(&root).unwrap();
+    let path = root.join("archive");
+    fs::write(&path, "original").unwrap();
+    Browser::open(&root).save("archive");
+    fs::write(root.join("another"), "not selected").unwrap();
+    let mut browser = Browser::open(&root);
+    assert_eq!(browser.request("GET", "saved", 200)[0]["name"], "archive");
+    browser.request("POST", "saved?ids=", 200);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+    let id = browser.save("archive");
+    browser.request("POST", "prepare?ids=0", 422);
+    let delete = browser.confirm_path(id);
+    browser.request("POST", &delete, 422);
+    let key = std::mem::take(&mut browser.key);
+    browser.request("POST", &format!("prepare?ids={id}"), 403);
+    browser.key = key;
+    fs::rename(&path, root.join("moved")).unwrap();
+    fs::write(&path, "new file").unwrap();
+    browser.request("POST", &format!("prepare?ids={id}"), 422);
+    assert_eq!(
+        Browser::open(&root).request("GET", "saved", 200),
+        serde_json::json!([])
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "new file");
+}
+
+#[test]
+fn irreversible_cleanup_rechecks_the_whole_selection_and_never_follows_a_link() {
+    let tmp = tempdir().unwrap();
+    let outside = tmp.path().join("keep");
+    fs::write(&outside, "untouched").unwrap();
+    let mut cases = Vec::new();
+    for name in ["unchanged", "changed"] {
+        let root = tmp.path().join(name);
+        let folder = root.join("archive");
+        fs::create_dir_all(folder.join("nested")).unwrap();
+        fs::write(folder.join("nested/data"), [7; 16384]).unwrap();
+        symlink(&outside, folder.join("link")).unwrap();
+        let browser = Browser::open(&root);
+        let id = browser.save("archive");
+        let confirm = browser.confirm_path(id);
+        cases.push((browser, folder, confirm));
+    }
+    let (modified, folder, confirm) = cases.pop().unwrap();
+    fs::write(folder.join("nested/new"), "created during countdown").unwrap();
+    thread::sleep(Duration::from_secs(5));
+    modified.request("POST", &confirm, 422);
+    assert!(folder.join("nested/data").exists() && folder.join("nested/new").exists());
+    let (browser, folder, confirm) = cases.pop().unwrap();
+    let result = browser.request("POST", &confirm, 200);
+    assert_eq!(result["remaining"], serde_json::json!([]));
+    assert!(!folder.exists());
+    assert_eq!(fs::read_to_string(outside).unwrap(), "untouched");
+    assert_eq!(browser.completed_view()["total"], 0);
+    browser.request("POST", &confirm, 409);
+}

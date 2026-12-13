@@ -18,9 +18,11 @@ use crossterm::{
     terminal::{self, DisableLineWrap, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen},
 };
 
+use crate::cleanup::Plan;
 use crate::model::{Entry, Query, View};
 use crate::session::{Session, State, stale};
 use chart::{Chart, Slot};
+pub(crate) use layout::bytes;
 use layout::{Layout, Zones};
 use paint::Canvas;
 
@@ -48,6 +50,12 @@ enum Hit {
 enum Popup {
     Help,
     Info(Entry),
+    Delete {
+        plan: Plan,
+        typed: String,
+        deadline: Option<Instant>,
+    },
+    Report(String),
 }
 
 #[derive(Default, Clone, Copy)]
@@ -83,6 +91,7 @@ struct App<'a> {
     mode: Mode,
     editing: Option<usize>,
     marks: Vec<Entry>,
+    marks_loaded: bool,
     review: bool,
     review_cursor: Cursor,
     popup: Option<Popup>,
@@ -107,7 +116,7 @@ impl<'a> App<'a> {
         };
         let mut chart = Chart::default();
         chart.update(&view, here.query.depth);
-        Ok(Self {
+        let mut app = Self {
             scan,
             state,
             view,
@@ -120,6 +129,7 @@ impl<'a> App<'a> {
             mode: Mode::Split,
             editing: None,
             marks: Vec::new(),
+            marks_loaded: false,
             review: false,
             review_cursor: Cursor::default(),
             popup: None,
@@ -129,7 +139,9 @@ impl<'a> App<'a> {
             wide: true,
             pixels: supports_graphics(),
             quit: false,
-        })
+        };
+        app.restore_marks();
+        Ok(app)
     }
 
     fn notify(&mut self, msg: impl Into<String>) {
@@ -189,8 +201,8 @@ impl<'a> App<'a> {
     fn load(&mut self, track: Option<u32>) -> io::Result<()> {
         let arc = self.arc.map(|s| self.chart.get(s).id);
         let q = &self.here.query;
-        let rebuild =
-            self.view.scanning || self.view.current.id != q.id || self.chart.depth() != q.depth;
+        let scanning = self.view.scanning;
+        let rebuild = scanning || self.view.current.id != q.id || self.chart.depth() != q.depth;
         self.view = self
             .scan
             .view(q)?
@@ -201,6 +213,10 @@ impl<'a> App<'a> {
         if rebuild {
             self.chart.update(&self.view, q.depth);
             self.arc = arc.and_then(|id| self.chart.find(id));
+        }
+        if scanning && !self.view.scanning {
+            self.restore_marks();
+            self.state = self.scan.status()?;
         }
         self.hover = None;
         Ok(())
@@ -215,24 +231,26 @@ impl<'a> App<'a> {
         if self.state != State::Updated {
             return Ok(());
         }
-        if !self.marks.is_empty() {
-            if requested {
-                self.notify("Clear the collector before switching indexes");
-            }
-            return Ok(());
-        }
         if !requested
             && (self.here.query.id != 0
                 || !self.here.query.search.is_empty()
                 || self.review
-                || self.popup.is_some()
+                || !matches!(self.popup, None | Some(Popup::Report(_)))
                 || self.editing.is_some()
                 || self.arc.is_some())
         {
             return Ok(());
         }
         self.state = self.scan.latest()?;
-        self.close_layers();
+        self.marks.clear();
+        self.restore_marks();
+        self.reset_root()
+    }
+
+    fn reset_root(&mut self) -> io::Result<()> {
+        self.review = false;
+        self.review_cursor = Cursor::default();
+        self.editing = None;
         self.back.clear();
         self.future.clear();
         self.here.query.id = 0;
@@ -253,7 +271,7 @@ impl<'a> App<'a> {
             })
             .flatten();
         self.load(track)?;
-        if !self.marks.is_empty() {
+        if self.view.scanning && !self.marks.is_empty() {
             self.marks = self.scan.collect(self.mark_ids())?;
         }
         if let Some(Popup::Info(entry)) = &mut self.popup
@@ -261,14 +279,14 @@ impl<'a> App<'a> {
         {
             *entry = live;
         }
-        if !self.view.scanning {
-            self.state = self.scan.status()?;
-        }
         Ok(())
     }
 
     fn fit(&mut self, page: usize) -> io::Result<()> {
         self.page = page.max(1);
+        if matches!(self.popup, Some(Popup::Delete { .. })) {
+            return Ok(());
+        }
         if self.review {
             self.review_cursor.fit(self.marks.len(), self.page);
             return Ok(());
@@ -391,35 +409,120 @@ impl<'a> App<'a> {
         self.marks.iter().map(|e| e.id).collect()
     }
 
+    fn restore_marks(&mut self) {
+        match self.scan.saved() {
+            Ok(marks) => {
+                self.marks = marks;
+                self.marks_loaded = true;
+            }
+            Err(error) => {
+                self.marks_loaded = false;
+                self.notify(format!("Cannot load collector: {error}"));
+            }
+        }
+    }
+
+    fn save_marks(&mut self, ids: Option<Vec<u32>>) -> bool {
+        let result = match ids {
+            Some(ids) => self.scan.save_visible(ids),
+            None => self.scan.save(Vec::new()),
+        };
+        match result {
+            Ok(marks) => {
+                self.marks = marks;
+                true
+            }
+            Err(error) => {
+                self.notify(format!("Collector not saved: {error}"));
+                false
+            }
+        }
+    }
+
     fn collect(&mut self, toggle: bool) -> io::Result<()> {
+        if !self.marks_loaded {
+            self.restore_marks();
+            if !self.marks_loaded || self.review {
+                return Ok(());
+            }
+        }
         let Some(id) = self.selected().map(|e| e.id) else {
             return Ok(());
         };
-        let before: u64 = self.marks.iter().map(|e| e.bytes).sum();
         if let Some(pos) = self.marks.iter().position(|e| e.id == id) {
             if !toggle && !self.review {
                 return Ok(());
             }
-            let entry = self.marks.remove(pos);
-            self.notify(format!("−{} selected", layout::bytes(entry.bytes)));
+            let mut ids = self.mark_ids();
+            ids.remove(pos);
+            if self.save_marks(Some(ids)) {
+                self.notify("Removed from list · files stay on disk");
+            }
         } else {
+            let before: u64 = self.marks.iter().map(|e| e.bytes).sum();
             let mut ids = self.mark_ids();
             ids.push(id);
-            let marks = self.scan.collect(ids)?;
-            if marks.len() > 500 {
-                self.notify("Collector full");
+            if ids.len() > 500 {
+                let marks = self.scan.collect(ids)?;
+                if marks.len() > 500 {
+                    self.notify("Collector full");
+                    return Ok(());
+                }
+                ids = marks.iter().map(|e| e.id).collect();
+            }
+            if !self.save_marks(Some(ids)) {
                 return Ok(());
             }
-            self.marks = marks;
             if self.marks.iter().any(|e| e.id == id) {
                 let after: u64 = self.marks.iter().map(|e| e.bytes).sum();
-                self.notify(format!(
-                    "+{} selected",
-                    layout::bytes(after.saturating_sub(before))
-                ));
+                self.notify(format!("+{} selected", bytes(after.saturating_sub(before))));
             } else {
                 self.notify("Already included");
             }
+        }
+        Ok(())
+    }
+
+    fn begin_delete(&mut self) {
+        if !self.marks_loaded {
+            self.restore_marks();
+            return;
+        }
+        if self.marks.is_empty() {
+            return;
+        }
+        let ids = self.mark_ids();
+        self.scroll = 0;
+        self.popup = Some(match Plan::prepare(self.scan, &ids) {
+            Ok(plan) => Popup::Delete {
+                plan,
+                typed: String::new(),
+                deadline: None,
+            },
+            Err(error) => Popup::Report(format!("Cannot delete: {error}")),
+        });
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match &self.popup {
+            Some(Popup::Delete { deadline, .. }) => *deadline,
+            _ => None,
+        }
+    }
+
+    fn execute_delete(&mut self) -> io::Result<()> {
+        let Some(Popup::Delete { plan, .. }) = self.popup.take() else {
+            return Ok(());
+        };
+        self.scroll = 0;
+        match plan.execute(self.scan) {
+            Ok(outcome) => {
+                self.marks = outcome.remaining;
+                self.popup = Some(Popup::Report(outcome.message));
+                self.reset_root()?;
+                self.update(false)?;
+            }
+            Err(error) => self.popup = Some(Popup::Report(format!("Delete failed: {error}"))),
         }
         Ok(())
     }
@@ -550,7 +653,14 @@ impl<'a> App<'a> {
 
     fn key(&mut self, key: KeyEvent) -> io::Result<()> {
         use KeyCode::*;
-        if key.kind == KeyEventKind::Release {
+        if key.kind == KeyEventKind::Release
+            || (key.kind == KeyEventKind::Repeat
+                && (matches!(self.popup, Some(Popup::Delete { .. }))
+                    || matches!(
+                        key.code,
+                        Backspace | Char('d' | 'D' | 'x' | 'X' | 'c' | 'C')
+                    )))
+        {
             return Ok(());
         }
         self.notice = None;
@@ -558,7 +668,10 @@ impl<'a> App<'a> {
             self.quit = true;
         } else if self.editing.is_some() {
             self.edit(key)?;
-        } else if key.modifiers.contains(KeyModifiers::ALT) && matches!(key.code, Left | Right) {
+        } else if key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, Left | Right)
+            && self.popup.is_none()
+        {
             self.history(key.code == Right)?;
         } else if (key.modifiers - KeyModifiers::SHIFT).is_empty() {
             self.command(key.code)?;
@@ -569,6 +682,34 @@ impl<'a> App<'a> {
 
     fn command(&mut self, key: KeyCode) -> io::Result<()> {
         use KeyCode::*;
+        if let Some(Popup::Delete {
+            typed, deadline, ..
+        }) = &mut self.popup
+        {
+            match key {
+                Esc => {
+                    self.popup = None;
+                    self.notify("Deletion canceled");
+                }
+                Up => self.move_by(-1),
+                Down => self.move_by(1),
+                PageUp => self.move_by(-(self.page as isize)),
+                PageDown => self.move_by(self.page as isize),
+                Home => self.scroll = 0,
+                End => self.scroll = usize::MAX,
+                Char('q') if deadline.is_some() => self.quit = true,
+                _ if deadline.is_some() => {}
+                Backspace => {
+                    typed.pop();
+                }
+                Char(c) if !c.is_control() && typed.len() < 7 => typed.push(c),
+                Enter if typed == "DELETE" => {
+                    *deadline = Some(Instant::now() + Duration::from_secs(5));
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
         match key {
             Char('q') => self.quit = true,
             Up | Char('k') => self.move_by(-1),
@@ -589,7 +730,8 @@ impl<'a> App<'a> {
                 }
             }
             Esc | Char('?') if self.popup.is_some() => self.popup = None,
-            _ if matches!(self.popup, Some(Popup::Help)) => {}
+            Enter if matches!(self.popup, Some(Popup::Report(_))) => self.popup = None,
+            _ if matches!(self.popup, Some(Popup::Help | Popup::Report(_))) => {}
             Char('y' | 'Y') => self.copy(key == Char('Y'))?,
             Backspace => self.collect(false)?,
             Char('p') => self.reveal()?,
@@ -608,13 +750,21 @@ impl<'a> App<'a> {
             }
             Char('i') => self.info(self.selected().unwrap_or(&self.view.current).id)?,
             Char('I') => self.info(self.view.current.id)?,
-            Char('c') => {
+            Char('c' | 'C') => {
+                if !self.marks_loaded {
+                    self.restore_marks();
+                }
                 self.arc = None;
                 self.review = !self.review;
             }
+            Char('d' | 'D') => self.begin_delete(),
             Enter => self.open()?,
             Left | Esc | Char('h') if self.review => self.review = false,
-            Char('C') if self.review => self.marks.clear(),
+            Char('x' | 'X') if self.review && self.marks_loaded && !self.marks.is_empty() => {
+                if self.save_marks(None) {
+                    self.notify("List cleared · files stay on disk");
+                }
+            }
             _ if self.review => {}
             Char('[') => self.history(false)?,
             Char(']') => self.history(true)?,
@@ -828,8 +978,14 @@ pub fn run(scan: &mut Session) -> io::Result<()> {
     let mut dirty = true;
     while !app.quit && !STOP.load(Ordering::Relaxed) {
         let now = Instant::now();
+        if app.deadline().is_some_and(|deadline| now >= deadline) {
+            app.execute_delete()?;
+            dirty = true;
+        }
         if now >= refresh {
-            if app.view.scanning {
+            if matches!(app.popup, Some(Popup::Delete { .. })) {
+                dirty |= app.deadline().is_some();
+            } else if app.view.scanning {
                 app.refresh()?;
                 dirty = true;
             } else if app.state == State::Refreshing {
@@ -866,7 +1022,11 @@ pub fn run(scan: &mut Session) -> io::Result<()> {
             std::mem::swap(&mut last, &mut frame);
             dirty = false;
         }
-        let wait = if app.view.scanning {
+        let wait = if let Some(deadline) = app.deadline() {
+            deadline
+                .min(refresh)
+                .saturating_duration_since(Instant::now())
+        } else if app.view.scanning {
             refresh.saturating_duration_since(Instant::now())
         } else {
             Duration::from_millis(250)

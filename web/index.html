@@ -116,10 +116,13 @@
         <span id="range"></span>
         <button id="next" class="icon-button" title="Next page" aria-label="Next page"><svg class="icon"><use href="#i-right"/></svg></button>
       </div>
-      <button id="review" title="Review collection (C)">
-        <svg class="icon"><use href="#i-tray"/></svg><strong>Collector</strong><span id="collected-count" class="count" hidden></span>
-        <span id="collected-size">Empty</span><span class="review-label">Review <svg class="icon"><use href="#i-right"/></svg></span>
-      </button>
+      <div id="shelf">
+        <button id="review" title="Review collector (C)" aria-keyshortcuts="C" disabled>
+          <svg class="icon"><use href="#i-tray"/></svg><strong>Collector</strong><span id="collected-count" class="count" hidden></span>
+          <span id="collected-size">Loading…</span><span class="review-label"><kbd>C</kbd> Review</span>
+        </button>
+        <button id="delete" class="action danger" aria-keyshortcuts="D" hidden disabled><kbd>D</kbd> Delete</button>
+      </div>
     </section>
   </main>
 
@@ -155,8 +158,37 @@
     <div class="dialog-head"><svg class="icon"><use href="#i-tray"/></svg><h2 id="collector-title">Collector</h2><button class="icon-button close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></div>
     <p id="summary"></p>
     <div class="dialog-body" id="collected"></div>
-    <p class="note">A review list for this tab. Nothing is moved or deleted. Folders already include their contents.</p>
-    <div class="dialog-actions"><button class="action" id="clear">Clear list</button><button class="action primary" id="copy-all"><svg class="icon"><use href="#i-copy"/></svg>Copy paths</button></div>
+    <p class="note"><kbd>Backspace</kbd> Remove · Clearing the list leaves files on disk.</p>
+    <p class="note" id="delete-hint" hidden>To change the collector or delete files, open the full URL printed by Diskbloom.</p>
+    <div class="dialog-actions">
+      <button class="action" id="clear" aria-keyshortcuts="X"><kbd>X</kbd> Clear list</button>
+      <button class="action" id="copy-all"><svg class="icon"><use href="#i-copy"/></svg>Copy paths</button>
+      <button class="action" id="retry-save" hidden>Retry save</button>
+      <button class="action danger" id="delete-list" aria-keyshortcuts="D" disabled><kbd>D</kbd> Delete</button>
+    </div>
+  </dialog>
+
+  <dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-warning">
+    <div class="dialog-head"><h2 id="delete-title">Delete permanently?</h2></div>
+    <p id="delete-summary"></p>
+    <p class="note" id="delete-warning">Folders include all their contents. This cannot be undone.</p>
+    <div class="dialog-body" tabindex="0" role="region" aria-label="Paths to delete"><ul id="delete-paths"></ul></div>
+    <form id="delete-form">
+      <label id="delete-prompt">Type <strong>DELETE</strong> to confirm
+        <input id="delete-phrase" autocomplete="off" autocorrect="off" spellcheck="false" autocapitalize="characters" required disabled>
+      </label>
+      <p id="countdown" role="status" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="action close" id="cancel-delete"><kbd>Esc</kbd> Cancel</button>
+        <button type="submit" class="action danger" id="start-delete" disabled>Delete in 5s</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="report" aria-labelledby="report-title">
+    <div class="dialog-head"><h2 id="report-title">Diskbloom</h2><button class="icon-button close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></div>
+    <div class="dialog-body"><p id="report-message"></p></div>
+    <div class="dialog-actions" id="report-actions" hidden><button class="action primary" id="report-retry">Retry</button></div>
   </dialog>
 
   <dialog id="scan" aria-labelledby="scan-title">
@@ -180,6 +212,10 @@
         <dt>Item details</dt><dd><kbd>I</kbd></dd>
         <dt>Collect · remove in review</dt><dd><kbd>Backspace</kbd></dd>
         <dt>Review collector</dt><dd><kbd>C</kbd></dd>
+        <dt>Clear list in review · keep files</dt><dd><kbd>X</kbd></dd>
+        <dt>Review for permanent deletion</dt><dd><kbd>D</kbd></dd>
+        <dt>Confirm · 5 seconds to cancel</dt><dd>Type DELETE, then <kbd>Enter</kbd></dd>
+        <dt>Cancel deletion</dt><dd><kbd>Esc</kbd></dd>
         <dt>Clear search / close</dt><dd><kbd>Esc</kbd></dd>
       </dl>
     </div>

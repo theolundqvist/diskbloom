@@ -1,0 +1,364 @@
+use super::{Request, Session, State};
+use crate::model::{Entry, Query};
+use crate::scan::{CheckedRoot, Stamp, display};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+const LIMIT: usize = 500;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Mark {
+    path: Vec<u8>,
+    stamp: Stamp,
+}
+
+impl Mark {
+    fn relative(&self) -> &Path {
+        Path::new(OsStr::from_bytes(&self.path))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Saved {
+    root: Vec<u8>,
+    marks: Vec<Mark>,
+}
+
+struct StateFile {
+    dir: File,
+    path: PathBuf,
+}
+
+fn changed() -> io::Error {
+    io::Error::new(
+        ErrorKind::InvalidInput,
+        "collector changed; reload and review it",
+    )
+}
+
+impl StateFile {
+    fn open(root: &Path, write: bool) -> io::Result<Option<Self>> {
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| std::env::home_dir().map(|home| home.join(".local/state")))
+            .ok_or_else(|| io::Error::other("no user state directory"))?;
+        let path = base.join("diskbloom");
+        if write {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&path)?;
+        }
+        let dir = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(&path)
+        {
+            Err(e) if !write && e.kind() == ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        let meta = dir.metadata()?;
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o7777 != 0o700 {
+            return Err(io::Error::other("unsafe collector directory"));
+        }
+        if write {
+            dir.lock()?;
+        }
+        let mut key = DefaultHasher::new();
+        key.write(root.as_os_str().as_bytes());
+        Ok(Some(Self {
+            dir,
+            path: path.join(format!("{:016x}.json", key.finish())),
+        }))
+    }
+
+    fn read(&self, root: &Path) -> io::Result<Saved> {
+        let root = root.as_os_str().as_bytes();
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.path)
+        {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(Saved {
+                    root: root.to_vec(),
+                    marks: Vec::new(),
+                });
+            }
+            result => result?,
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o7777 != 0o600
+            || meta.nlink() != 1
+        {
+            return Err(io::Error::other("unsafe collector file"));
+        }
+        let saved: Saved = serde_json::from_reader(io::BufReader::new(file))?;
+        if saved.root != root || saved.marks.len() > LIMIT {
+            return Err(io::Error::new(ErrorKind::InvalidData, "invalid collector"));
+        }
+        Ok(saved)
+    }
+
+    fn write(&self, saved: &Saved) -> io::Result<()> {
+        let tmp = self
+            .path
+            .with_extension(format!("{}.tmp", std::process::id()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let result = (|| {
+            file.write_all(&serde_json::to_vec(saved)?)?;
+            file.sync_all()?;
+            fs::rename(&tmp, &self.path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result?;
+        self.dir.sync_all()
+    }
+}
+
+impl Session {
+    fn read_marks(&self) -> io::Result<Vec<Mark>> {
+        match StateFile::open(&self.root, false)? {
+            Some(file) => Ok(file.read(&self.root)?.marks),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn selected(&mut self, ids: Vec<u32>) -> io::Result<Vec<(Entry, Vec<u8>)>> {
+        if self.exact {
+            return self
+                .call::<Option<_>>(Request::Selected(ids))?
+                .ok_or_else(changed);
+        }
+        let entries = self.collect(ids.clone())?;
+        let returned: HashSet<_> = entries.iter().map(|entry| entry.id).collect();
+        for id in ids {
+            if !returned.contains(&id) && self.collect(vec![id])?.first().map(|e| e.id) != Some(id)
+            {
+                return Err(changed());
+            }
+        }
+        let base = display(self.root.as_os_str().as_bytes());
+        entries
+            .into_iter()
+            .map(|entry| {
+                let relative = Path::new(&entry.path)
+                    .strip_prefix(&base)
+                    .map_err(|_| changed())?;
+                let path = relative.as_os_str().as_bytes();
+                if path.contains(&b'\\') {
+                    return Err(changed());
+                }
+                let path = path.to_vec();
+                Ok((entry, path))
+            })
+            .collect()
+    }
+
+    fn legacy_id(&mut self, path: &[u8]) -> io::Result<Option<u32>> {
+        if path.is_empty() {
+            return Ok(Some(0));
+        }
+        let name = display(path);
+        if name.contains('\\') || name.as_bytes() != path {
+            return Ok(None);
+        }
+        let mut query = Query {
+            depth: 0,
+            limit: LIMIT,
+            sort: "name".into(),
+            ..Query::default()
+        };
+        for part in name.split('/') {
+            query.offset = 0;
+            loop {
+                let Some(view) = self.view(&query)? else {
+                    return Ok(None);
+                };
+                if let Some(entry) = view.items.iter().find(|entry| entry.name == part) {
+                    query.id = entry.id;
+                    break;
+                }
+                query.offset += view.items.len();
+                if query.offset >= view.total || view.items.is_empty() {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(query.id))
+    }
+
+    fn restore(&mut self, marks: Vec<Mark>) -> io::Result<(Vec<Entry>, Vec<Mark>)> {
+        if marks.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let scanning = self.status()? == State::Scanning;
+        let ids: Vec<Option<u32>> = if self.exact {
+            self.call(Request::Resolve(
+                marks.iter().map(|m| m.path.clone()).collect(),
+            ))?
+        } else {
+            marks
+                .iter()
+                .map(|m| self.legacy_id(&m.path))
+                .collect::<io::Result<_>>()?
+        };
+        let root = CheckedRoot::open(&self.root, self.identity)?;
+        let mut resolved = HashMap::new();
+        let mut visible = Vec::new();
+        let mut pending = Vec::new();
+        for (mark, id) in marks.into_iter().zip(ids) {
+            if !root
+                .stamp(&mark.path)
+                .is_ok_and(|stamp| stamp == mark.stamp)
+            {
+                continue;
+            }
+            if let Some(id) = id {
+                resolved.insert(id, mark.stamp);
+                visible.push(id);
+            } else if scanning {
+                pending.push(mark);
+            }
+        }
+        let mut entries = self.collect(visible)?;
+        entries.retain(|entry| {
+            resolved
+                .get(&entry.id)
+                .is_some_and(|s| s.is_dir() == entry.dir)
+        });
+        self.shown.extend(resolved);
+        Ok((entries, pending))
+    }
+
+    pub fn saved(&mut self) -> io::Result<Vec<Entry>> {
+        let marks = self.read_marks()?;
+        self.shown.clear();
+        let (entries, pending) = self.restore(marks)?;
+        self.pending = Some(pending);
+        Ok(entries)
+    }
+
+    pub fn save(&mut self, ids: Vec<u32>) -> io::Result<Vec<Entry>> {
+        let clear = ids.is_empty();
+        self.update_marks(ids, clear)
+    }
+
+    pub fn save_visible(&mut self, ids: Vec<u32>) -> io::Result<Vec<Entry>> {
+        self.update_marks(ids, false)
+    }
+
+    fn update_marks(&mut self, mut ids: Vec<u32>, clear: bool) -> io::Result<Vec<Entry>> {
+        if ids.len() > LIMIT {
+            return Err(changed());
+        }
+        let file = StateFile::open(&self.root, true)?.unwrap();
+        let mut saved = file.read(&self.root)?;
+        if clear {
+            saved.marks.clear();
+            file.write(&saved)?;
+            self.pending = Some(Vec::new());
+            self.shown.clear();
+            return Ok(Vec::new());
+        }
+        let mut pending = Vec::new();
+        if let Some(seen) = &self.pending {
+            let hidden = seen
+                .iter()
+                .filter(|m| saved.marks.contains(m))
+                .cloned()
+                .collect();
+            let (found, unresolved) = self.restore(hidden)?;
+            ids.extend(found.into_iter().map(|entry| entry.id));
+            pending = unresolved;
+        } else if !saved.marks.is_empty() && self.status()? == State::Scanning {
+            pending = self.restore(saved.marks.clone())?.1;
+        }
+        let selected = self.selected(ids)?;
+        let root = CheckedRoot::open(&self.root, self.identity)?;
+        let mut entries = Vec::with_capacity(selected.len());
+        let mut marks = Vec::with_capacity(selected.len() + pending.len());
+        for (entry, path) in selected {
+            let stamp = root.stamp(&path).map_err(|_| changed())?;
+            if stamp.is_dir() != entry.dir
+                || self.shown.get(&entry.id).is_some_and(|old| old != &stamp)
+            {
+                return Err(changed());
+            }
+            entries.push(entry);
+            marks.push(Mark { path, stamp });
+        }
+        pending.retain(|p| !marks.iter().any(|m| p.relative().starts_with(m.relative())));
+        if marks.len() + pending.len() > LIMIT {
+            return Err(changed());
+        }
+        marks.extend(pending);
+        saved.marks = marks;
+        file.write(&saved)?;
+        self.pending = Some(saved.marks.split_off(entries.len()));
+        self.shown.clear();
+        self.shown.extend(
+            entries
+                .iter()
+                .zip(saved.marks)
+                .map(|(e, m)| (e.id, m.stamp)),
+        );
+        Ok(entries)
+    }
+
+    pub fn check_saved(&mut self, ids: &[u32]) -> io::Result<Vec<Entry>> {
+        if ids.is_empty()
+            || ids.len() > LIMIT
+            || ids.contains(&0)
+            || self.status()? == State::Scanning
+        {
+            return Err(changed());
+        }
+        let marks = self.read_marks()?;
+        if marks.len() != ids.len() {
+            return Err(changed());
+        }
+        let selected = self.selected(ids.to_vec())?;
+        if selected.len() != ids.len() {
+            return Err(changed());
+        }
+        let root = CheckedRoot::open(&self.root, self.identity)?;
+        let mut entries = Vec::with_capacity(ids.len());
+        let mut expected: HashMap<_, _> = marks.into_iter().map(|m| (m.path, m.stamp)).collect();
+        for (entry, path) in selected {
+            let stamp = expected.remove(&path).ok_or_else(changed)?;
+            if entry.dir != stamp.is_dir()
+                || entry.path.contains('\\')
+                || self
+                    .root
+                    .join(OsStr::from_bytes(&path))
+                    .as_os_str()
+                    .as_bytes()
+                    != entry.path.as_bytes()
+                || root.stamp(&path)? != stamp
+                || self.shown.get(&entry.id).is_some_and(|old| old != &stamp)
+            {
+                return Err(changed());
+            }
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+}

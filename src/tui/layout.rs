@@ -4,10 +4,12 @@ use crossterm::{event::KeyCode, terminal};
 
 use super::chart::{Chart, Geometry, Renderer};
 use super::paint::{
-    BG, COLORS, Canvas, FAINT, GOLD, INK, LINE, MINT, Rect, SUB, split_at_width, tail, width,
+    BG, COLORS, Canvas, Color, FAINT, GOLD, INK, LINE, MINT, Rect, SUB, split_at_width, tail, width,
 };
 use super::{App, Hit, Mode, Popup};
 use crate::model::Entry;
+
+const RED: Color = Color(255, 112, 121);
 
 #[derive(Clone, Copy)]
 pub(super) struct Metrics {
@@ -428,6 +430,10 @@ impl Layout {
         if compact {
             return Ok(());
         }
+        if self.list.is_none() && !app.marks.is_empty() {
+            self.collector(app, c, zones, area);
+            return Ok(());
+        }
         let mut path = trail(current, entry);
         if self.list.is_none() {
             path.push_str(&format!(
@@ -514,20 +520,27 @@ impl Layout {
         let x = area.x;
         let end = x + area.w;
         if app.review {
-            let total = bytes(collected(app));
-            let stop = c.right(end, self.top, area.w / 2, &total, MINT);
-            c.title(
-                x,
-                self.top,
-                stop - x - 1,
-                &format!("Collector  ·  {}", count(app.marks.len() as u64, "path")),
-                INK,
-            );
-            if self.first >= self.top + 4 {
-                let y = self.top + if self.spacious { 2 } else { 1 };
-                c.text(x, y, area.w, "Selected, not deleted", SUB);
+            let heading = format!("Collector  ·  {}", count(app.marks.len() as u64, "path"));
+            c.title(x, self.top, area.w, &heading, INK);
+            let y = self.top + if self.spacious { 2 } else { 1 };
+            let color = if app.marks.is_empty() { FAINT } else { MINT };
+            let next = c.title(x, y, 12, "X Clear list", color);
+            zones.key(x, y, next - x, 'X');
+            let note = if area.w >= 63 {
+                "Files stay on disk. Clearing frees no space."
+            } else if area.w >= 33 {
+                "Files stay on disk."
+            } else {
+                "Files stay"
+            };
+            if area.w >= 24 {
+                c.text(next + 2, y, end - next - 2, note, SUB);
+            } else if self.first > y + 2 {
+                c.text(x, y + 1, area.w, "Files stay on disk.", SUB);
             }
-            c.line(x, self.first - 1, area.w);
+            if self.first > y + 1 {
+                c.line(x, self.first - 1, area.w);
+            }
             return;
         }
         let q = &app.here.query;
@@ -595,7 +608,11 @@ impl Layout {
         let n = app.count();
         if n == 0 {
             let msg = if app.review {
-                "Backspace adds an item"
+                if area.w >= 46 {
+                    "Esc to browse · Backspace to collect an item"
+                } else {
+                    "Empty · Esc to browse"
+                }
             } else if !app.here.query.search.is_empty() {
                 "No matches in this folder"
             } else if app.view.scanning {
@@ -749,36 +766,47 @@ impl Layout {
 
     fn collector(&self, app: &App, c: &mut Canvas, zones: &mut Zones, area: Rect) {
         let y = self.bottom;
-        let end = area.x + area.w;
-        if c.h >= 22 {
+        let mut end = area.x + area.w;
+        if c.h >= 22 && self.list.is_some() {
             c.line(area.x, y - 1, area.w);
         }
-        let caption = if app.review { "‹ Back" } else { "Collector" };
-        let start = c.text(
-            area.x,
-            y,
-            area.w,
-            caption,
-            if app.review { MINT } else { SUB },
-        );
-        zones.key(area.x, y, area.w, 'c');
-        let label = if app.review {
-            "Y Copy paths".into()
-        } else if app.marks.is_empty() {
-            "Empty".into()
-        } else {
-            format!("{} · {}", app.marks.len(), bytes(collected(app)))
-        };
-        let stop = c.right(
-            end,
-            y,
-            end.saturating_sub(start + 1),
-            &label,
-            if app.marks.is_empty() { SUB } else { MINT },
-        );
-        if app.review {
-            zones.key(stop, y, end - stop, 'Y');
+        if !app.marks.is_empty() {
+            let at = end - 8;
+            c.title(at, y, 8, "D Delete", RED);
+            zones.key(at, y, 8, 'D');
+            end = at - if area.w >= 34 { 3 } else { 1 };
         }
+        zones.key(area.x, y, end - area.x, 'c');
+        let room = end - area.x;
+        let label = if !app.marks_loaded {
+            "Retry".to_owned()
+        } else if app.marks.is_empty() {
+            "Empty".to_owned()
+        } else {
+            let size = bytes(collected(app));
+            if !app.review && room >= 43 {
+                format!("{} · {size} selected", app.marks.len())
+            } else if room >= 40 || (app.review && room >= 25) {
+                format!("{size} selected")
+            } else if room >= 22 {
+                format!("{} · {size}", app.marks.len())
+            } else {
+                size
+            }
+        };
+        let color = if app.marks.is_empty() { SUB } else { MINT };
+        let stop = c.right(end, y, room, &label, color);
+        let mut start = area.x;
+        if !app.review && stop >= start + 20 {
+            start = c.text(start, y, 9, "Collector", SUB) + 2;
+        }
+        let caption = match (app.review, stop - start) {
+            (true, 0..=6) => "‹",
+            (true, _) => "‹ Back",
+            (false, 0..=8) => "C",
+            (false, _) => "C Review",
+        };
+        start = c.title(start, y, stop - start, caption, MINT);
         if app.count() > self.rows && stop > start + 11 {
             let indicator = format!(
                 "{} / {}",
@@ -797,7 +825,18 @@ impl Layout {
             c.line(self.pad, self.footer - 1, c.w - self.pad * 2);
         }
         let actions: &[(&str, &str, KeyCode)] = match &app.popup {
-            Some(Popup::Help) => &[
+            Some(Popup::Delete {
+                typed, deadline, ..
+            }) => {
+                if deadline.is_some() {
+                    &[("Esc", "Cancel", Esc)]
+                } else if typed == "DELETE" {
+                    &[("Esc", "Cancel", Esc), ("↵", "Confirm", Enter)]
+                } else {
+                    &[("Esc", "Cancel", Esc), ("↑↓", "Scroll", Down)]
+                }
+            }
+            Some(Popup::Help | Popup::Report(_)) => &[
                 ("Esc", "Close", Esc),
                 ("↑", "Up", Up),
                 ("↓", "Down", Down),
@@ -807,7 +846,11 @@ impl Layout {
                 ("Esc", "Close", Esc),
                 ("p", "Parent", Char('p')),
                 ("y", "Copy path", Char('y')),
-                ("Backspace", "Collect", Backspace),
+                (
+                    "Backspace",
+                    if app.review { "Remove" } else { "Collect" },
+                    Backspace,
+                ),
             ],
             None if app.editing.is_some() => &[
                 ("↵", "Keep", Enter),
@@ -816,18 +859,24 @@ impl Layout {
                 ("↓", "Next", Down),
             ],
             None if app.review => &[
+                ("Backspace", "Remove", Backspace),
                 ("Esc", "Back", Esc),
                 ("↵", "Open", Enter),
-                ("Backspace", "Remove", Backspace),
                 ("Y", "Copy paths", Char('Y')),
-                ("C", "Clear", Char('C')),
+            ],
+            None if c.w < 55 => &[
+                ("Backspace", "Collect", Backspace),
+                ("C", "Review", Char('c')),
+                ("?", "Help", Char('?')),
+                ("q", "Quit", Char('q')),
             ],
             None if app.arc.is_some() => &[
                 ("↵", "Open", Enter),
                 ("←", "Inner", Left),
                 ("→", "Outer", Right),
-                ("Tab", "List", Tab),
                 ("Backspace", "Collect", Backspace),
+                ("C", "Review", Char('c')),
+                ("Tab", "List", Tab),
                 ("i", "Details", Char('i')),
                 ("?", "Help", Char('?')),
                 ("q", "Quit", Char('q')),
@@ -837,7 +886,7 @@ impl Layout {
                 ("Esc", "Up", Esc),
                 ("/", "Find", Char('/')),
                 ("Backspace", "Collect", Backspace),
-                ("c", "Review", Char('c')),
+                ("C", "Review", Char('c')),
                 ("s", "Sort", Char('s')),
                 ("R", "Refresh", Char('R')),
                 ("v", "View", Char('v')),
@@ -856,15 +905,16 @@ impl Layout {
         };
         for &(key, title, action) in actions {
             let len = width(key) + width(title) + 1;
-            let reserve = if app.popup.is_none() && !app.review && app.editing.is_none() {
-                match action {
-                    Char('?') => gap + 6,
-                    Char('q') => 0,
-                    _ => 12 + gap * 2,
-                }
-            } else {
-                0
-            };
+            let reserve =
+                if c.w >= 55 && app.popup.is_none() && !app.review && app.editing.is_none() {
+                    match action {
+                        Char('?') => gap + 6,
+                        Char('q') => 0,
+                        _ => 12 + gap * 2,
+                    }
+                } else {
+                    0
+                };
             if x + len + reserve > c.w - self.pad {
                 continue;
             }
@@ -882,6 +932,87 @@ impl Layout {
         let x = (c.w - span) / 2;
         let mut lines = Vec::new();
         let title = match app.popup.as_ref().unwrap() {
+            Popup::Delete {
+                typed, deadline, ..
+            } => {
+                let y = self.top;
+                c.title(x, y, span, "Delete permanently?", RED);
+                if span >= 49 {
+                    let summary = format!(
+                        "{} · {} selected",
+                        count(app.marks.len() as u64, "path"),
+                        bytes(collected(app))
+                    );
+                    c.right(x + span, y, span - 21, &summary, INK);
+                }
+                let warning = if span >= 58 {
+                    "Folders include all contents. This cannot be undone."
+                } else if span >= 32 {
+                    "Folders include all contents."
+                } else {
+                    "Folders + contents"
+                };
+                c.text(x, y + 1, span, warning, SUB);
+                let first = y + 2 + usize::from(self.spacious);
+                let rows = self.bottom - first - 1;
+                let mut paths = Vec::new();
+                for entry in &app.marks {
+                    let mut rest = entry.path.as_str();
+                    let mut first_line = true;
+                    while !rest.is_empty() {
+                        let (line, more) = split_at_width(rest, span - 2);
+                        paths.push((first_line, line));
+                        rest = more;
+                        first_line = false;
+                    }
+                }
+                app.scroll = app.scroll.min(paths.len().saturating_sub(rows));
+                for (i, &(start, line)) in paths.iter().skip(app.scroll).take(rows).enumerate() {
+                    if start {
+                        c.put(x, first + i, '•', RED);
+                    }
+                    c.text(x + 2, first + i, span - 2, line, INK);
+                }
+                if paths.len() > rows {
+                    let position = format!("↑↓ {} / {}", app.scroll + 1, paths.len());
+                    c.right(x + span, self.bottom - 1, span, &position, SUB);
+                }
+                if let Some(deadline) = deadline {
+                    let seconds = deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis()
+                        .div_ceil(1000);
+                    c.title(
+                        x,
+                        self.bottom,
+                        span,
+                        &format!("Deleting in {seconds}s…"),
+                        RED,
+                    );
+                } else {
+                    let at = c.title(x, self.bottom, 13, "Type DELETE: ", RED);
+                    let end = c.text(at, self.bottom, span - 13, typed, INK);
+                    if end < x + span {
+                        c.put(end, self.bottom, '▏', MINT);
+                    }
+                    if span >= 54 {
+                        c.right(
+                            x + span,
+                            self.bottom,
+                            span - 23,
+                            "Enter starts a 5s cancel window",
+                            SUB,
+                        );
+                    }
+                }
+                return;
+            }
+            Popup::Report(message) => {
+                for line in message.lines() {
+                    lines.push(("", line.to_owned()));
+                }
+                "Disk cleanup"
+            }
             Popup::Help => {
                 for &(keys, text) in HELP {
                     lines.push((keys, text.to_owned()));
@@ -1031,7 +1162,7 @@ fn percent(value: u64, total: u64) -> String {
     }
 }
 
-pub(super) fn bytes(value: u64) -> String {
+pub(crate) fn bytes(value: u64) -> String {
     let mut size = value as f64;
     for unit in ["B", "KB", "MB", "GB", "TB", "PB", "EB"] {
         if size < 999.5 {
@@ -1088,6 +1219,14 @@ fn timestamp(seconds: u64) -> String {
 }
 
 const HELP: &[(&str, &str)] = &[
+    ("Backspace", "Collect · remove from the list in review"),
+    ("C", "Review the saved collector · Esc returns to browsing"),
+    ("X  in review", "Clear list only · files stay on disk"),
+    ("D", "Review for permanent deletion · type DELETE, Enter"),
+    (
+        "Esc",
+        "Cancel deletion, including during the 5-second countdown",
+    ),
     (
         "↑ ↓  or  k j",
         "Move through entries or around the focused ring",
@@ -1114,8 +1253,6 @@ const HELP: &[(&str, &str)] = &[
         "Sort by size, name, modified, files · reverse order",
     ),
     ("i  I  p", "Details · current folder · containing folder"),
-    ("Backspace", "Add to collector · remove in review"),
-    ("c  C", "Review paths · clear the collector while reviewing"),
     (
         "y  Y",
         "Request copy of path / collector via terminal OSC 52",
@@ -1127,8 +1264,8 @@ const HELP: &[(&str, &str)] = &[
     ("?  q", "Help · quit"),
     ("", ""),
     (
-        "Read only",
-        "Allocated bytes, not file lengths. Nothing is deleted.",
+        "Selected size",
+        "Allocated bytes. Other links or snapshots can limit space freed.",
     ),
     (
         "Rings",

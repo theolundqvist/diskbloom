@@ -79,7 +79,61 @@ pub(super) fn metadata(fd: &OwnedFd) -> io::Result<Metadata> {
     stat(fd.as_raw_fd(), c"")
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    device: libc::dev_t,
+    inode: u64,
+    pub(super) kind: libc::mode_t,
+    created: (i64, i64),
+}
+
+impl Stamp {
+    pub fn is_dir(&self) -> bool {
+        self.kind == libc::S_IFDIR
+    }
+}
+
+pub(super) struct Inspection {
+    pub meta: Metadata,
+    pub stamp: Stamp,
+    pub owner: libc::uid_t,
+    pub size: u64,
+    pub nanos: i64,
+}
+
+pub(super) fn stamp(root: &OwnedFd, mount: Mount, relative: &[u8]) -> io::Result<Stamp> {
+    let changed = || io::Error::new(io::ErrorKind::InvalidInput, "item moved outside the scan");
+    if relative.is_empty() {
+        return inspect::<true>(root.as_raw_fd(), c"").map(|s| s.stamp);
+    }
+    let mut parent = None;
+    let mut names = relative.split(|c| *c == b'/').peekable();
+    while let Some(bytes) = names.next() {
+        if bytes.is_empty() || bytes == b"." || bytes == b".." {
+            return Err(changed());
+        }
+        let name = CString::new(bytes)?;
+        let fd = parent.as_ref().unwrap_or(root).as_raw_fd();
+        if names.peek().is_none() {
+            let s = inspect::<true>(fd, &name)?;
+            return (s.meta.mount == mount)
+                .then_some(s.stamp)
+                .ok_or_else(changed);
+        }
+        let child = open(fd, &name, libc::O_RDONLY)?;
+        if metadata(&child)?.mount != mount {
+            return Err(changed());
+        }
+        parent = Some(child);
+    }
+    Err(changed())
+}
+
 pub(super) fn stat(fd: RawFd, name: &CStr) -> io::Result<Metadata> {
+    inspect::<false>(fd, name).map(|s| s.meta)
+}
+
+pub(super) fn inspect<const BIRTH: bool>(fd: RawFd, name: &CStr) -> io::Result<Inspection> {
     #[cfg(target_os = "linux")]
     {
         // Unlike st_dev, the mount ID also distinguishes bind mounts.
@@ -91,13 +145,15 @@ pub(super) fn stat(fd: RawFd, name: &CStr) -> io::Result<Metadata> {
                 fd,
                 name.as_ptr(),
                 flags,
-                libc::STATX_BASIC_STATS | libc::STATX_MNT_ID,
+                libc::STATX_BASIC_STATS
+                    | libc::STATX_MNT_ID
+                    | if BIRTH { libc::STATX_BTIME } else { 0 },
                 data.as_mut_ptr(),
             )
         };
         if rc == 0 {
             let s = unsafe { data.assume_init() };
-            return Ok(Metadata {
+            let meta = Metadata {
                 mount: Mount {
                     device: libc::makedev(s.stx_dev_major, s.stx_dev_minor),
                     id: if s.stx_mask & libc::STATX_MNT_ID != 0 {
@@ -111,6 +167,24 @@ pub(super) fn stat(fd: RawFd, name: &CStr) -> io::Result<Metadata> {
                 modified: s.stx_mtime.tv_sec.max(0) as u64,
                 dir: s.stx_mode as libc::mode_t & libc::S_IFMT == libc::S_IFDIR,
                 linked: s.stx_nlink > 1,
+            };
+            let created = if s.stx_mask & libc::STATX_BTIME != 0 {
+                s.stx_btime
+            } else {
+                s.stx_ctime
+            };
+            let stamp = Stamp {
+                device: meta.mount.device,
+                inode: meta.inode,
+                kind: s.stx_mode as libc::mode_t & libc::S_IFMT,
+                created: (created.tv_sec, i64::from(created.tv_nsec)),
+            };
+            return Ok(Inspection {
+                meta,
+                stamp,
+                owner: s.stx_uid,
+                size: s.stx_size,
+                nanos: i64::from(s.stx_mtime.tv_nsec),
             });
         }
         let error = io::Error::last_os_error();
@@ -135,7 +209,7 @@ pub(super) fn stat(fd: RawFd, name: &CStr) -> io::Result<Metadata> {
         return Err(io::Error::last_os_error());
     }
     let s = unsafe { data.assume_init() };
-    Ok(Metadata {
+    let meta = Metadata {
         mount: Mount {
             device: s.st_dev,
             id: 0,
@@ -145,6 +219,22 @@ pub(super) fn stat(fd: RawFd, name: &CStr) -> io::Result<Metadata> {
         modified: s.st_mtime.max(0) as u64,
         dir: s.st_mode & libc::S_IFMT == libc::S_IFDIR,
         linked: s.st_nlink > 1,
+    };
+    let stamp = Stamp {
+        device: meta.mount.device,
+        inode: meta.inode,
+        kind: s.st_mode & libc::S_IFMT,
+        #[cfg(target_os = "linux")]
+        created: (s.st_ctime, s.st_ctime_nsec),
+        #[cfg(target_os = "macos")]
+        created: (s.st_birthtime, s.st_birthtime_nsec),
+    };
+    Ok(Inspection {
+        meta,
+        stamp,
+        owner: s.st_uid,
+        size: s.st_size as u64,
+        nanos: s.st_mtime_nsec,
     })
 }
 

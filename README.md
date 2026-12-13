@@ -57,10 +57,12 @@ Use the mouse or press `Tab` to move from the list onto the rings. Up and down t
 | Inspect selection | `i` | `i` |
 | Collect / remove in review | `Backspace` | `Backspace` |
 | Review | `c` | `c` |
+| Clear the list in review (keep files) | `x` | `x` |
+| Review permanent deletion | `d` | `d` |
 | Show controls | `?` | `?` |
 | Quit | `q` | `Ctrl-C` in the serving terminal |
 
-Direct Kitty and Ghostty sessions draw a pixel-resolution map. In tmux, Mosh and other text terminals, Diskbloom fits colored Unicode shapes to each cell. With a Nerd Font, set `DISKBLOOM_POWERLINE=1` for smoother diagonals. A taller pane gives the map more detail. Press `v` to switch between the split view, list and map. On narrow terminals the list takes priority.
+Direct Kitty and Ghostty sessions draw a pixel-resolution map. In tmux, Mosh and other text terminals, Diskbloom fits colored fractional blocks to each cell. A taller pane gives the map more detail. Press `v` to switch between the split view, list and map. On narrow terminals the list takes priority.
 
 ## In the browser
 
@@ -68,7 +70,9 @@ Direct Kitty and Ghostty sessions draw a pixel-resolution map. In tmux, Mosh and
 
 The chart and ranked list stay linked. Follow a large slice, search recursively for a name, or tap a breadcrumb to return to an earlier folder. One to six rings are visible at once; you can keep opening folders beyond that.
 
-**The collector is a review list, not a trash can.** Select a few paths to see their total. Adding a parent replaces its selected descendants so nothing counts twice. Copy paths from the browser, or use `y` for a path and `Y` for the whole list in terminals that allow OSC 52 clipboard requests. Diskbloom never moves or deletes your files.
+**Backspace collects.** Selecting a folder replaces any of its selected children. Reopen the same scan folder to pick up your list, including when switching between terminal and browser. Only the paths you collect and their file identities are saved in your private state directory. In review, Backspace removes one selection and `x` clears the list. Neither touches the files.
+
+**Delete frees space.** Press `d` or choose Delete. Review the paths, including every folder whose contents will be removed. Type `DELETE` and confirm. Press Esc during the five-second countdown to cancel. After that, removal is permanent, not a move to Trash. Stop writers first: a change or permission error can stop cleanup partway through. Remaining items stay in the collector. The result shows the change in available volume space, which can include unrelated disk activity.
 
 ### Exploring over SSH
 
@@ -78,7 +82,7 @@ On the remote machine, run `diskbloom --web --port 8080 .`. Forward that port fr
 ssh -N -L 8080:127.0.0.1:8080 user@host
 ```
 
-Open `http://127.0.0.1:8080/` locally. The server binds to IPv4 loopback only. It embeds all assets, with no external scripts, analytics or cloud account. Other processes on the same host can access scan metadata, including paths, while the server is running. Use it on trusted machines.
+Open the full URL printed by Diskbloom locally. Keep it private: its fragment enables deletion for that server session. The server binds to IPv4 loopback only. It embeds all assets, with no external scripts, analytics or cloud account. Other processes on the same host can access scan metadata, including paths, while the server is running. Use it on trusted machines.
 
 <br clear="right">
 
