@@ -117,6 +117,7 @@
         <button id="next" class="icon-button" title="Next page" aria-label="Next page"><svg class="icon"><use href="#i-right"/></svg></button>
       </div>
       <div id="shelf">
+        <div id="cleanup" role="status" hidden><span class="spinner" aria-hidden="true"></span><span id="cleanup-status"></span></div>
         <button id="review" title="Review collector (C)" aria-keyshortcuts="C" disabled>
           <svg class="icon"><use href="#i-tray"/></svg><strong>Collector</strong><span id="collected-count" class="count" hidden></span>
           <span id="collected-size">Loading…</span><span class="review-label"><kbd>C</kbd> Review</span>
@@ -211,7 +212,7 @@
         <dt>Clear list in review · keep files</dt><dd><kbd>X</kbd></dd>
         <dt>Review for permanent deletion</dt><dd><kbd>D</kbd></dd>
         <dt>Start 3-second countdown</dt><dd><kbd>Enter</kbd></dd>
-        <dt>Cancel deletion</dt><dd><kbd>Esc</kbd></dd>
+        <dt>Cancel countdown</dt><dd><kbd>Esc</kbd></dd>
         <dt>Clear search / close</dt><dd><kbd>Esc</kbd></dd>
       </dl>
     </div>

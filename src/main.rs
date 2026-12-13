@@ -43,7 +43,8 @@ Usage: diskbloom [--fresh] [DIRECTORY]
 
 Backspace collects, C reviews, X clears the list in review. D opens permanent
 deletion for the collector. Review paths and press Enter to confirm; Esc
-cancels the three-second countdown. JSON commands never delete files.
+cancels the three-second countdown. After zero, cleanup finishes in the
+background even if you quit. JSON commands never delete files.
 The default directory is the current folder. Use -- before a literal directory name.
 Inspect and search wait for a complete index. Times are Unix seconds unless marked ms.";
 
@@ -112,6 +113,26 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
         Some("search") => Mode::Search,
         Some("status") => Mode::Status,
         Some("index") => Mode::Index,
+        Some("--cleanup-worker") => {
+            args.next();
+            let root = args.next().ok_or("missing cleanup root")?;
+            let worker = args.next().ok_or("missing index root")?;
+            let control = io::stdin()
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|e| e.to_string())?;
+            let index = io::stdout()
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|e| e.to_string())?;
+            return session::cleanup::worker(
+                root.into(),
+                worker.into(),
+                control.into(),
+                index.into(),
+            )
+            .map_err(|e| e.to_string());
+        }
         Some("--worker") => {
             args.next();
             let root = args.next().ok_or("missing worker root")?;

@@ -109,10 +109,8 @@ impl Layout {
             w: span,
             h: (bottom + 1).saturating_sub(top),
         };
-        let chart_ok = !app.review
-            && matches!(app.popup, None | Some(Popup::Delete { .. }))
-            && w >= 28
-            && h >= 13;
+        let chart_ok =
+            !app.review && (app.popup.is_none() || app.reviewing_delete()) && w >= 28 && h >= 13;
         let (chart, list) = if chart_ok && app.mode == Mode::Chart {
             (Some(body), None)
         } else if chart_ok && app.mode == Mode::Split && app.wide {
@@ -195,7 +193,7 @@ impl Layout {
             renderer.clear(out)?;
         }
         let deleting = matches!(app.popup, Some(Popup::Delete { .. }));
-        if app.popup.is_some() && !deleting {
+        if app.popup.is_some() && !app.reviewing_delete() {
             self.popup(app, c, zones);
         } else {
             if !app.review {
@@ -225,7 +223,7 @@ impl Layout {
                 }
             }
         }
-        if deleting || app.motion.phase == Phase::Done {
+        if app.reviewing_delete() {
             zones.plot = None;
             if c.h >= 14 {
                 c.line(self.pad, self.footer - 1, c.w - self.pad * 2);
@@ -246,6 +244,10 @@ impl Layout {
             c.line(x, y + 1, end - x);
         }
         let room = end - start;
+        if app.popup.is_some() && matches!(app.motion.phase, Phase::Done | Phase::Receipt) {
+            c.right(end, y, room, &app.motion.receipt, MINT);
+            return;
+        }
         if let Some((notice, _)) = &app.notice {
             c.right(end, y, room, notice, MINT);
             return;
@@ -463,7 +465,11 @@ impl Layout {
         if compact {
             return Ok(());
         }
-        if self.list.is_none() && !app.marks.is_empty() {
+        if self.list.is_none()
+            && (!app.marks.is_empty()
+                || app.deleting
+                || matches!(app.motion.phase, Phase::Done | Phase::Receipt))
+        {
             self.collector(app, c, zones, area);
             return Ok(());
         }
@@ -555,6 +561,9 @@ impl Layout {
         if app.review {
             let heading = format!("Collector  ·  {}", count(app.marks.len() as u64, "path"));
             c.title(x, self.top, area.w, &heading, INK);
+            if app.deleting || app.reviewing_delete() {
+                return;
+            }
             let y = self.top + if self.spacious { 2 } else { 1 };
             let color = if app.marks.is_empty() { FAINT } else { MINT };
             let next = c.title(x, y, 12, "X Clear list", color);
@@ -964,8 +973,22 @@ impl Layout {
         if c.h >= 22 && self.list.is_some() {
             c.line(area.x, y - 1, area.w);
         }
+        if matches!(app.popup, Some(Popup::Preparing { .. })) {
+            zones.reset();
+            c.title(area.x, y, area.w, "Checking…", SUB);
+            let at = c.right(end, y, 10, "Esc Cancel", INK);
+            zones.add(at, y, end - at, Hit::Key(KeyCode::Esc));
+            return;
+        }
+        if app.deleting {
+            let caption = if app.review { "‹ Back" } else { "C Review" };
+            let stop = c.title(area.x, y, area.w, caption, MINT);
+            zones.key(area.x, y, stop - area.x, 'c');
+            c.right(end, y, end - stop, "Deleting…", RED);
+            return;
+        }
         let m = &app.motion;
-        if m.phase == Phase::Done || (m.phase == Phase::Receipt && app.marks.is_empty()) {
+        if matches!(m.phase, Phase::Done | Phase::Receipt) {
             let msg = format!("✓  {}", m.receipt);
             c.title(area.x, y, area.w, &msg, MINT);
             if m.phase == Phase::Done && c.h >= 22 {
@@ -1067,7 +1090,7 @@ impl Layout {
             c.line(self.pad, self.footer - 1, c.w - self.pad * 2);
         }
         let actions: &[(&str, &str, KeyCode)] = match &app.popup {
-            Some(Popup::Delete { .. }) => unreachable!(),
+            Some(Popup::Preparing { .. } | Popup::Delete { .. }) => unreachable!(),
             Some(Popup::Help | Popup::Report(_)) => &[
                 ("Esc", "Close", Esc),
                 ("↑", "Up", Up),
@@ -1136,6 +1159,9 @@ impl Layout {
             1
         };
         for &(key, title, action) in actions {
+            if app.deleting && action == Backspace {
+                continue;
+            }
             let len = width(key) + width(title) + 1;
             let reserve =
                 if c.w >= 55 && app.popup.is_none() && !app.review && app.editing.is_none() {
@@ -1164,7 +1190,7 @@ impl Layout {
         let x = (c.w - span) / 2;
         let mut lines = Vec::new();
         let title = match app.popup.as_ref().unwrap() {
-            Popup::Delete { .. } => unreachable!(),
+            Popup::Preparing { .. } | Popup::Delete { .. } => unreachable!(),
             Popup::Report(message) => {
                 for line in message.lines() {
                     lines.push(("", line.to_owned()));

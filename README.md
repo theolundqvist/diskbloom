@@ -72,7 +72,9 @@ The chart and ranked list stay linked. Follow a large slice, search recursively 
 
 **Backspace collects.** Selecting a folder replaces any of its selected children. Reopen the same scan folder to pick up your list, including when switching between terminal and browser. Only the paths you collect and their file identities are saved in your private state directory. In review, Backspace removes one selection and `x` clears the list. Neither touches the files.
 
-**Delete frees space.** Press `d` or choose Delete. Diskbloom checks the selected paths on disk, even while the map refreshes. Review the current total and any changes shown under the paths. Deleting a folder includes its current contents. Press Enter or choose **Delete in 3s** to confirm, or Esc to cancel. Removal is permanent, not a move to Trash. Stop writers first: changes after review can block deletion or interrupt cleanup. Remaining items stay in the collector. The result shows the change in available volume space, which can include unrelated disk activity.
+**Delete frees space.** Press `d` or choose Delete. Review the paths and current total, including any changes since the scan. Deleting a folder includes its current contents. Press Enter or choose **Delete in 3s** to confirm. Esc cancels during the countdown.
+
+**After zero, deletion is permanent and runs in the background.** You can keep browsing or quit. Reopen the same folder to see the result. Stop writers first: changes can block deletion or interrupt cleanup. Remaining items stay in the collector. Free space updates independently of the map and may reflect unrelated disk activity.
 
 Set `DISKBLOOM_REDUCE_MOTION=1` to skip terminal animations. The browser follows the system’s reduced motion preference. Neither changes the cancellation window.
 

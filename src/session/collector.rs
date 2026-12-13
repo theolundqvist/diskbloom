@@ -205,21 +205,20 @@ impl Session {
         Ok(Some(query.id))
     }
 
+    pub fn resolve(&mut self, paths: Vec<Vec<u8>>) -> io::Result<Vec<Option<u32>>> {
+        if self.exact {
+            self.call(Request::Resolve(paths))
+        } else {
+            paths.iter().map(|path| self.legacy_id(path)).collect()
+        }
+    }
+
     fn restore(&mut self, marks: Vec<Mark>) -> io::Result<(Vec<Entry>, Vec<Mark>)> {
         if marks.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
         let scanning = self.status()? == State::Scanning;
-        let ids: Vec<Option<u32>> = if self.exact {
-            self.call(Request::Resolve(
-                marks.iter().map(|m| m.path.clone()).collect(),
-            ))?
-        } else {
-            marks
-                .iter()
-                .map(|m| self.legacy_id(&m.path))
-                .collect::<io::Result<_>>()?
-        };
+        let ids = self.resolve(marks.iter().map(|m| m.path.clone()).collect())?;
         let root = CheckedRoot::open(&self.root, self.identity)?;
         let mut resolved = HashMap::new();
         let mut visible = Vec::new();
@@ -257,12 +256,17 @@ impl Session {
     }
 
     pub fn save(&mut self, ids: Vec<u32>) -> io::Result<Vec<Entry>> {
-        let clear = ids.is_empty();
-        self.update_marks(ids, clear)
+        let _guard = self.edit_guard()?;
+        self.update_marks(ids, true)
     }
 
     pub fn save_visible(&mut self, ids: Vec<u32>) -> io::Result<Vec<Entry>> {
+        let _guard = self.edit_guard()?;
         self.update_marks(ids, false)
+    }
+
+    pub(crate) fn save_remaining(&mut self, ids: Vec<u32>) -> io::Result<()> {
+        self.update_marks(ids, true).map(drop)
     }
 
     fn update_marks(&mut self, mut ids: Vec<u32>, clear: bool) -> io::Result<Vec<Entry>> {
@@ -271,7 +275,7 @@ impl Session {
         }
         let file = StateFile::open(&self.root, true)?.unwrap();
         let mut saved = file.read(&self.root)?;
-        if clear {
+        if clear && ids.is_empty() {
             saved.marks.clear();
             file.write(&saved)?;
             self.pending = Some(Vec::new());
@@ -357,6 +361,7 @@ impl Session {
             {
                 return Err(changed());
             }
+            self.shown.insert(entry.id, stamp);
             entries.push(entry);
         }
         Ok(entries)

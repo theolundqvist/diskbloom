@@ -115,12 +115,15 @@ impl Chart {
         }
     }
 
-    pub(super) fn prepare_reflow(&mut self, v: &View) {
+    pub(super) fn prepare_reflow(&mut self, v: &View) -> bool {
         let mut spans = Vec::new();
         for seg in self.rings.iter().flatten() {
             if seg.selected && seg.parent.is_none_or(|p| !self.get(p).selected) {
                 spans.push(seg.original);
             }
+        }
+        if spans.is_empty() {
+            return false;
         }
         self.removed = spans.iter().map(|(a, b)| b - a).sum();
         let removed_before = |x: f32| spans.iter().map(|(a, b)| (x - a).clamp(0.0, b - a)).sum();
@@ -135,6 +138,7 @@ impl Chart {
                     .map(|s| (v.chart[s.source].path.clone(), s.color)),
             );
         }
+        true
     }
 
     pub(super) fn animate(&mut self, m: &Motion) {

@@ -55,7 +55,7 @@ impl Browser {
     fn completed_view(&self) -> Value {
         for _ in 0..200 {
             let view = self.request("GET", "view", 200);
-            if view["scanning"] == false {
+            if view["scanning"] == false && view["refreshing"] != true {
                 return view;
             }
             thread::sleep(Duration::from_millis(10));
@@ -68,7 +68,12 @@ impl Browser {
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        write!(socket, "{method} /api/{path} HTTP/1.1\r\nHost: {0}\r\nOrigin: http://{0}\r\nX-Diskbloom: 1\r\nX-Diskbloom-Key: {1}\r\nX-Diskbloom-Epoch: {2}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", self.addr, self.key, self.epoch).unwrap();
+        let epoch = if self.epoch.is_empty() {
+            String::new()
+        } else {
+            format!("X-Diskbloom-Epoch: {}\r\n", self.epoch)
+        };
+        write!(socket, "{method} /api/{path} HTTP/1.1\r\nHost: {0}\r\nOrigin: http://{0}\r\nX-Diskbloom: 1\r\nX-Diskbloom-Key: {1}\r\n{epoch}Content-Length: 0\r\nConnection: close\r\n\r\n", self.addr, self.key).unwrap();
         let mut reply = String::new();
         socket.read_to_string(&mut reply).unwrap();
         let (head, body) = reply.split_once("\r\n\r\n").unwrap();
@@ -77,7 +82,7 @@ impl Browser {
             status.to_string(),
             "{body}"
         );
-        if status == 200 {
+        if matches!(status, 200 | 202) {
             serde_json::from_str(body).unwrap()
         } else {
             Value::Null
@@ -104,6 +109,18 @@ impl Browser {
         let plan = self.request("POST", &format!("prepare?ids={id}"), 200);
         assert_eq!(plan["countdown_ms"], 3000);
         plan["ticket"].as_str().unwrap().to_owned()
+    }
+
+    fn receipt(&self) -> Value {
+        for _ in 0..250 {
+            let status = self.request("GET", "cleanup", 200);
+            if status["state"] == "finished" {
+                return status;
+            }
+            assert_eq!(status["state"], "running");
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("cleanup did not finish")
     }
 
     fn confirm_path(&self, review: &str) -> String {
@@ -160,6 +177,8 @@ fn review_uses_live_contents_even_when_a_nested_edit_is_newer_than_the_map() {
         .unwrap()
         .set_modified(UNIX_EPOCH + Duration::from_secs(before + 60))
         .unwrap();
+    let latest = Browser::open(&root);
+    assert_eq!(latest.completed_view()["current"]["modified"], before + 60);
     let plan = browser.request("POST", &format!("prepare?ids={id}"), 200);
     assert_eq!(
         plan["review"]["changes"][id.to_string()],
@@ -168,7 +187,8 @@ fn review_uses_live_contents_even_when_a_nested_edit_is_newer_than_the_map() {
     assert_eq!(browser.completed_view()["current"]["modified"], before);
     let delete = browser.confirm_path(plan["ticket"].as_str().unwrap());
     thread::sleep(Duration::from_secs(3));
-    assert_eq!(browser.request("POST", &delete, 200)["success"], true);
+    browser.request("POST", &delete, 202);
+    assert_eq!(browser.receipt()["success"], true);
     assert!(!folder.exists());
     assert_eq!(
         fs::read_to_string(root.join("keep")).unwrap(),
@@ -234,6 +254,10 @@ fn irreversible_cleanup_rechecks_the_whole_selection_and_never_follows_a_link() 
     let (review, untouched, ticket) = cases.pop().unwrap();
     let (modified, folder, changed_ticket) = cases.pop().unwrap();
     let (browser, original, original_ticket) = cases.pop().unwrap();
+    let path = browser.request("GET", "saved", 200)[0]["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let delete = browser.confirm_path(&original_ticket);
     let confirm = modified.confirm_path(&changed_ticket);
     fs::write(folder.join("nested/new"), "created during countdown").unwrap();
@@ -241,13 +265,80 @@ fn irreversible_cleanup_rechecks_the_whole_selection_and_never_follows_a_link() 
     let just_confirmed = review.confirm_path(&ticket);
     review.request("POST", &just_confirmed, 422);
     assert!(untouched.join("nested/data").exists());
-    modified.request("POST", &confirm, 422);
+    modified.request("POST", &confirm, 202);
+    let rejected = modified.receipt();
+    assert_eq!(rejected["success"], false);
+    assert!(
+        rejected["message"]
+            .as_str()
+            .unwrap()
+            .contains("changed during review")
+    );
     assert!(folder.join("nested/data").exists() && folder.join("nested/new").exists());
-    let result = browser.request("POST", &delete, 200);
+    assert_eq!(modified.request("GET", "saved", 200)[0]["name"], "archive");
+    browser.request("POST", &delete, 202);
+    let result = browser.receipt();
     assert_eq!(result["success"], true);
-    assert_eq!(result["remaining"], serde_json::json!([]));
     assert!(!original.exists());
     assert_eq!(fs::read_to_string(outside).unwrap(), "untouched");
+    let mut browser = browser;
+    let old = std::mem::take(&mut browser.epoch);
     assert_eq!(browser.completed_view()["total"], 0);
+    browser.epoch = old;
     browser.request("POST", &delete, 409);
+    browser.request("GET", "view", 409);
+    let query = serde_urlencoded::to_string([("path", path)]).unwrap();
+    let location = browser.request("GET", &format!("resolve?{query}"), 200);
+    assert_eq!(location["id"], 0);
+    browser.epoch = location["epoch"].as_str().unwrap().to_owned();
+    assert_eq!(browser.request("GET", "saved", 200), serde_json::json!([]));
+}
+
+#[test]
+fn cleanup_outlives_the_server_and_browsing_stays_available_until_the_receipt() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("work");
+    fs::create_dir_all(root.join("projects")).unwrap();
+    fs::write(root.join("archive"), [5; 8192]).unwrap();
+    fs::write(root.join("projects/keep"), "still here").unwrap();
+    let browser = Browser::open(&root);
+    let id = browser.save("archive");
+    let delete = browser.confirm_path(&browser.prepare(id));
+    thread::sleep(Duration::from_secs(3));
+    let state_dir = fs::File::open(tmp.path().join("state/diskbloom")).unwrap();
+    state_dir.lock().unwrap();
+    assert_eq!(browser.request("POST", &delete, 202)["state"], "running");
+    assert_eq!(browser.request("GET", "cleanup", 200)["state"], "running");
+    let found = browser.request("GET", "view?search=keep", 200);
+    assert_eq!(found["items"][0]["name"], "keep");
+    browser.request("POST", &delete, 423);
+    browser.request("POST", "saved?ids=", 423);
+    drop(browser);
+    let reopened = Browser::open(&root);
+    assert_eq!(reopened.request("GET", "cleanup", 200)["state"], "running");
+    drop(state_dir);
+    let receipt = reopened.receipt();
+    assert_eq!(receipt["success"], true);
+    assert!(
+        receipt["message"]
+            .as_str()
+            .unwrap()
+            .contains("Deleted 1 of 1")
+    );
+    assert!(!root.join("archive").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("projects/keep")).unwrap(),
+        "still here"
+    );
+    let next = Browser::open(&root);
+    assert_eq!(next.receipt(), receipt);
+    next.request("POST", "ack?ticket=wrong", 200);
+    assert_eq!(next.receipt(), receipt);
+    next.request(
+        "POST",
+        &format!("ack?ticket={}", receipt["id"].as_str().unwrap()),
+        200,
+    );
+    assert_eq!(next.request("GET", "cleanup", 200)["state"], "idle");
+    assert_eq!(next.request("GET", "saved", 200), serde_json::json!([]));
 }

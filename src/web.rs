@@ -1,11 +1,13 @@
-use crate::cleanup::{COUNTDOWN, Plan, nonce};
+use crate::cleanup::{COUNTDOWN, nonce};
 use crate::model::{Query, View};
+use crate::session::cleanup::{Plan, Preparation, Status};
 use crate::session::{Session, State};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Cursor};
 use std::net::Ipv4Addr;
-use std::time::Instant;
+use std::path::{Component, Path};
+use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
@@ -84,6 +86,43 @@ struct BrowserView<'a> {
     #[serde(flatten)]
     view: &'a View,
     epoch: &'a str,
+    refreshing: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Location {
+    path: String,
+}
+
+fn folder(scan: &mut Session, path: &str) -> io::Result<u32> {
+    let relative = Path::new(path)
+        .strip_prefix(scan.root())
+        .map_err(io::Error::other)?;
+    if relative
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(io::Error::other("Invalid path"));
+    }
+    let paths = relative
+        .ancestors()
+        .take(500)
+        .filter_map(|p| p.to_str().filter(|s| !s.contains('\\') && !s.is_empty()))
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+    for id in scan.resolve(paths)?.into_iter().flatten() {
+        let q = Query {
+            id,
+            depth: 0,
+            limit: 1,
+            ..Query::default()
+        };
+        if scan.view(&q)?.is_some_and(|v| v.current.dir) {
+            return Ok(id);
+        }
+    }
+    Ok(0)
 }
 
 fn value<'a>(request: &'a Request, key: &'static str) -> Option<&'a str> {
@@ -119,8 +158,46 @@ struct Browser {
     key: String,
     epoch: String,
     revisions: HashMap<String, u64>,
+    checking: Option<(Request, Preparation)>,
     pending: Option<(String, Plan)>,
+    running: bool,
     refreshing: bool,
+}
+
+impl Browser {
+    fn cancel_review(&mut self) {
+        self.pending = None;
+        if let Some((request, _)) = self.checking.take() {
+            let _ = fail(request, 409, "Review the collector again");
+        }
+    }
+
+    fn review(&mut self) -> io::Result<()> {
+        let Some((_, checking)) = &mut self.checking else {
+            return Ok(());
+        };
+        let ready = checking.try_ready();
+        if matches!(ready, Ok(None)) {
+            return Ok(());
+        }
+        let (request, _) = self.checking.take().unwrap();
+        let plan = match ready {
+            Ok(Some(plan)) => plan,
+            Err(e) => return fail(request, 422, &e.to_string()),
+            Ok(None) => unreachable!(),
+        };
+        let ticket = nonce()?;
+        json(
+            request,
+            &serde_json::json!({
+                "ticket": ticket,
+                "countdown_ms": COUNTDOWN.as_millis(),
+                "review": plan.review,
+            }),
+        )?;
+        self.pending = Some((ticket, plan));
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -148,17 +225,43 @@ fn handle(
         return fail(request, 414, "Query too long");
     }
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
-    if browser.refreshing && path.starts_with("/api/") && scan.status()? == State::Updated {
-        scan.latest()?;
-        browser.refreshing = false;
-        browser.epoch = nonce()?;
+    if path == "/api/cleanup" && request.method() == &Method::Get && get("X-Diskbloom") == Some("1")
+    {
+        let status = scan.cleanup_status()?;
+        if matches!(status, Status::Running) {
+            browser.running = true;
+        } else if browser.running || matches!(status, Status::Finished(_)) {
+            browser.running = false;
+            browser.refreshing = matches!(scan.status()?, State::Refreshing | State::Updated);
+        }
+        return json(request, &status);
+    }
+    if browser.refreshing
+        && path.starts_with("/api/")
+        && browser.pending.is_none()
+        && browser.checking.is_none()
+    {
+        match scan.status()? {
+            State::Updated => {
+                browser.refreshing = scan.latest()? == State::Refreshing;
+                browser.epoch = nonce()?;
+                browser.revisions.clear();
+            }
+            State::Ready => browser.refreshing = false,
+            _ => {}
+        }
     }
     let epoch = &browser.epoch;
-    let revisions = &mut browser.revisions;
+    if request.method() == &Method::Get
+        && matches!(path, "/api/view" | "/api/saved" | "/api/collect")
+        && get("X-Diskbloom-Epoch").is_some_and(|e| e != epoch)
+    {
+        return fail(request, 409, "Reload the explorer to use the current index");
+    }
     if request.method() == &Method::Post
         && matches!(
             path,
-            "/api/saved" | "/api/prepare" | "/api/confirm" | "/api/delete"
+            "/api/saved" | "/api/prepare" | "/api/confirm" | "/api/delete" | "/api/ack"
         )
     {
         if get("X-Diskbloom") != Some("1")
@@ -167,14 +270,21 @@ fn handle(
         {
             return fail(request, 403, "Open the full URL printed by Diskbloom");
         }
+        if request.body_length().unwrap_or(0) != 0 || get("Transfer-Encoding").is_some() {
+            return fail(request, 400, "Unexpected request body");
+        }
+        if path == "/api/ack" {
+            let Ok(input) = serde_urlencoded::from_str::<Confirmation>(query) else {
+                return fail(request, 400, "Expected a cleanup receipt");
+            };
+            scan.ack_cleanup(&input.ticket)?;
+            return json(request, &serde_json::json!({}));
+        }
         if get("X-Diskbloom-Epoch") != Some(epoch.as_str()) {
             return fail(request, 409, "Reload the explorer to use the current index");
         }
-        if browser.refreshing {
-            return fail(request, 423, "Wait for the map to refresh");
-        }
-        if request.body_length().unwrap_or(0) != 0 || get("Transfer-Encoding").is_some() {
-            return fail(request, 400, "Unexpected request body");
+        if matches!(scan.cleanup_status()?, Status::Running) {
+            return fail(request, 423, "Cleanup already in progress");
         }
         if matches!(path, "/api/confirm" | "/api/delete") {
             let Ok(input) = serde_urlencoded::from_str::<Confirmation>(query) else {
@@ -191,22 +301,19 @@ fn handle(
                 if plan.deadline.is_some() {
                     return fail(request, 403, "Review the collector again");
                 }
-                plan.confirm(now);
+                if let Err(e) = plan.confirm() {
+                    return fail(request, 422, &e.to_string());
+                }
                 let ticket = nonce()?;
                 let result = serde_json::json!({ "ticket": ticket });
                 browser.pending = Some((ticket, plan));
                 return json(request, &result);
             }
-            let next_epoch = nonce()?;
-            return match plan.execute(scan) {
-                Ok(outcome) => {
-                    browser.epoch = next_epoch;
-                    revisions.clear();
-                    browser.refreshing = !matches!(scan.status(), Ok(State::Ready) | Err(_));
-                    json(request, &outcome)
-                }
-                Err(e) => fail(request, 422, &e.to_string()),
-            };
+            if let Err(e) = plan.start() {
+                return fail(request, 422, &e.to_string());
+            }
+            browser.running = true;
+            return send(request, 202, "application/json", br#"{"state":"running"}"#);
         }
         let Ok(writer) = revision(&request) else {
             return fail(request, 400, "Invalid collector revision");
@@ -215,22 +322,16 @@ fn handle(
             return fail(request, 400, "Expected up to 500 item IDs");
         };
         if path == "/api/prepare" {
-            browser.pending = None;
-            let plan = match Plan::prepare(scan, &ids) {
+            browser.cancel_review();
+            let checking = match Preparation::start(scan, &ids) {
                 Ok(p) => p,
                 Err(e) => return fail(request, 422, &e.to_string()),
             };
-            let ticket = nonce()?;
-            let result = serde_json::json!({
-                "ticket": ticket,
-                "countdown_ms": COUNTDOWN.as_millis(),
-                "review": plan.review,
-            });
-            browser.pending = Some((ticket, plan));
-            return json(request, &result);
+            browser.checking = Some((request, checking));
+            return Ok(());
         }
         if let Some((key, seq)) = writer
-            && revisions.get(key).is_some_and(|last| *last >= seq)
+            && browser.revisions.get(key).is_some_and(|last| *last >= seq)
         {
             return match scan.saved() {
                 Ok(items) => json(request, &items),
@@ -244,9 +345,9 @@ fn handle(
         };
         return match saved {
             Ok(items) => {
-                browser.pending = None;
+                browser.cancel_review();
                 if let Some((key, seq)) = writer {
-                    revisions.insert(key.to_owned(), seq);
+                    browser.revisions.insert(key.to_owned(), seq);
                 }
                 json(request, &items)
             }
@@ -280,6 +381,15 @@ fn handle(
         ),
         "/favicon.ico" => send(request, 204, "image/x-icon", &[]),
         _ if get("X-Diskbloom") != Some("1") => fail(request, 403, "Use the local explorer"),
+        "/api/resolve" => {
+            let Ok(location) = serde_urlencoded::from_str::<Location>(query) else {
+                return fail(request, 400, "Expected a folder in this map");
+            };
+            match folder(scan, &location.path) {
+                Ok(id) => json(request, &serde_json::json!({ "id": id, "epoch": epoch })),
+                Err(_) => fail(request, 400, "Unknown folder in this map"),
+            }
+        }
         "/api/view" => {
             let Ok(q) = serde_urlencoded::from_str::<Query>(query) else {
                 return fail(request, 400, "Invalid query");
@@ -288,10 +398,14 @@ fn handle(
                 return fail(request, 400, "Invalid page, depth or sort");
             }
             match scan.view(&q)? {
-                Some(mut view) => {
-                    view.scanning |= browser.refreshing;
-                    json(request, &BrowserView { view: &view, epoch })
-                }
+                Some(view) => json(
+                    request,
+                    &BrowserView {
+                        view: &view,
+                        epoch,
+                        refreshing: browser.refreshing,
+                    },
+                ),
                 None => fail(request, 404, "Unknown directory"),
             }
         }
@@ -316,15 +430,30 @@ pub fn serve(mut scan: Session, port: u16) -> io::Result<()> {
         key: nonce()?,
         epoch: nonce()?,
         revisions: HashMap::new(),
+        checking: None,
         pending: None,
-        refreshing: false,
+        running: false,
+        refreshing: matches!(scan.status()?, State::Refreshing | State::Updated),
     };
     println!(
         "Diskbloom  http://{addr}/#key={}  ·  Keep this link private  ·  Press Ctrl-C to stop",
         browser.key
     );
     loop {
-        let request = if let Some((_, plan)) = &browser.pending {
+        if let Err(e) = browser.review()
+            && !matches!(
+                e.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            )
+        {
+            eprintln!("diskbloom: {e}");
+        }
+        let request = if browser.checking.is_some() {
+            let Some(request) = server.recv_timeout(Duration::from_millis(16))? else {
+                continue;
+            };
+            request
+        } else if let Some((_, plan)) = &browser.pending {
             let Some(request) =
                 server.recv_timeout(plan.expires.saturating_duration_since(Instant::now()))?
             else {

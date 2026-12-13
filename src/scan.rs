@@ -62,6 +62,10 @@ impl CheckedRoot {
         })
     }
 
+    pub fn space(&self) -> io::Result<(u64, u64)> {
+        os::space(&self.fd)
+    }
+
     pub fn stamp(&self, relative: &[u8]) -> io::Result<Stamp> {
         os::stamp(&self.fd, self.mount, relative)
     }

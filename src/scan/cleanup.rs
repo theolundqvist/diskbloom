@@ -1,7 +1,7 @@
 use super::os::{self, Directory, Mount};
 use crate::{model::Entry, session::Session};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -12,6 +12,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub(crate) const COUNTDOWN: Duration = Duration::from_secs(3);
+pub(crate) const VALIDITY: Duration = Duration::from_secs(600);
 
 pub(crate) fn nonce() -> io::Result<String> {
     let mut bytes = [0; 24];
@@ -19,14 +20,12 @@ pub(crate) fn nonce() -> io::Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-#[derive(Serialize)]
 pub(crate) struct Outcome {
     pub success: bool,
-    pub remaining: Vec<Entry>,
     pub message: String,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Review {
     pub bytes: u64,
     pub changes: HashMap<u32, String>,
@@ -227,6 +226,7 @@ impl Member {
 impl Target {
     fn prepare(
         entry: Entry,
+        indexed: &Entry,
         root: &Path,
         mount: Mount,
         review: &mut Review,
@@ -236,7 +236,7 @@ impl Target {
         if entry.id == 0 || !path.starts_with(root) || protected(path) {
             return Err(io::Error::other(format!("Protected: {}", entry.path)));
         }
-        if entry.errors != 0 {
+        if entry.errors != 0 || indexed.errors != 0 {
             return Err(io::Error::other(format!(
                 "Unreadable contents: {}",
                 entry.path
@@ -249,7 +249,7 @@ impl Target {
         if (tree.stamp.kind == libc::S_IFDIR) != entry.dir {
             return Err(changed());
         }
-        review.include(&entry, totals);
+        review.include(indexed, totals);
         Ok(Self {
             parent: os::metadata(&parent)?.inode,
             entry,
@@ -269,21 +269,22 @@ impl Target {
 }
 
 impl Plan {
-    pub(crate) fn prepare(scan: &mut Session, ids: &[u32]) -> io::Result<Self> {
-        let entries = scan.check_saved(ids)?;
-        let mount = os::metadata(&os::open_root(scan.root())?)?.mount;
+    pub(crate) fn prepare(root: &Path, entries: Vec<(Entry, &Entry)>) -> io::Result<Self> {
+        let mount = os::metadata(&os::open_root(root)?)?.mount;
         let mut review = Review::default();
         let mut links = HashSet::new();
         let targets = entries
             .into_iter()
-            .map(|e| Target::prepare(e, scan.root(), mount, &mut review, &mut links))
+            .map(|(entry, indexed)| {
+                Target::prepare(entry, indexed, root, mount, &mut review, &mut links)
+            })
             .collect::<io::Result<Vec<_>>>()?;
         Ok(Self {
-            ids: ids.to_vec(),
+            ids: targets.iter().map(|t| t.entry.id).collect(),
             targets,
             mount,
             review,
-            expires: Instant::now() + Duration::from_secs(600),
+            expires: Instant::now() + VALIDITY,
             deadline: None,
         })
     }
@@ -332,27 +333,16 @@ impl Plan {
                 crate::tui::bytes(after.abs_diff(before))
             ));
         }
-        let mut remaining: Vec<_> = self
+        let remaining = self
             .targets
-            .into_iter()
+            .iter()
             .skip(removed)
-            .map(|t| t.entry)
+            .map(|t| t.entry.id)
             .collect();
-        match scan.save(remaining.iter().map(|e| e.id).collect()) {
-            Ok(saved) => remaining = saved,
-            Err(e) => {
-                success = false;
-                message.push_str(&format!(" · Could not save list: {e}"));
-            }
-        }
-        if let Err(e) = scan.refresh_after_delete() {
+        if let Err(e) = scan.save_remaining(remaining) {
             success = false;
-            message.push_str(&format!(" · Refresh failed: {e}"));
+            message.push_str(&format!(" · Could not save list: {e}"));
         }
-        Ok(Outcome {
-            success,
-            remaining,
-            message,
-        })
+        Ok(Outcome { success, message })
     }
 }

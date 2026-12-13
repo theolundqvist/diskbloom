@@ -1,3 +1,4 @@
+pub(crate) mod cleanup;
 mod collector;
 
 use crate::model::{Entry, Query, View};
@@ -14,7 +15,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -64,6 +65,26 @@ fn receive<T: DeserializeOwned>(input: &mut BufReader<UnixStream>) -> io::Result
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+fn worker_command() -> io::Result<Command> {
+    #[cfg(target_os = "linux")]
+    let executable = "/proc/self/exe";
+    #[cfg(not(target_os = "linux"))]
+    let executable = std::env::current_exe()?;
+    Ok(Command::new(executable))
+}
+
+fn detached(command: &mut Command) -> io::Result<Child> {
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
 fn private_dir() -> io::Result<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     let dir = PathBuf::from(format!("/tmp/diskbloom-{uid}"));
@@ -97,11 +118,6 @@ fn rpc<T: DeserializeOwned>(input: &mut BufReader<UnixStream>, req: Request) -> 
     receive::<Result<T, String>>(input)?.map_err(io::Error::other)
 }
 
-struct Renewal {
-    input: BufReader<UnixStream>,
-    started: bool,
-}
-
 pub struct Session {
     input: BufReader<UnixStream>,
     root: PathBuf,
@@ -110,7 +126,6 @@ pub struct Session {
     exact: bool,
     pending: Option<Vec<collector::Mark>>,
     shown: std::collections::HashMap<u32, crate::scan::Stamp>,
-    renewal: Option<Renewal>,
 }
 
 impl Session {
@@ -121,7 +136,11 @@ impl Session {
         identity: (u64, u64),
     ) -> io::Result<Option<Self>> {
         let mut input = BufReader::new(stream);
-        let relative = root.strip_prefix(worker).unwrap().as_os_str().as_bytes();
+        let relative = root
+            .strip_prefix(worker)
+            .map_err(io::Error::other)?
+            .as_os_str()
+            .as_bytes();
         let opened = rpc(
             &mut input,
             Request::Open {
@@ -143,7 +162,6 @@ impl Session {
             exact,
             pending: None,
             shown: Default::default(),
-            renewal: None,
         }))
     }
 
@@ -188,7 +206,7 @@ impl Session {
         let socket = endpoint(&dir, root, id);
         let listener = UnixListener::bind(&socket)?;
         let stream = UnixStream::connect(&socket)?;
-        let mut command = Command::new(std::env::current_exe()?);
+        let mut command = worker_command()?;
         command
             .arg("--worker")
             .arg(root)
@@ -196,15 +214,7 @@ impl Session {
             .stdin(Stdio::from(OwnedFd::from(listener)))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        command.spawn()?;
+        detached(&mut command)?;
         drop(lock);
         let session = Self::connect(stream, root, root, id)?
             .ok_or_else(|| io::Error::other("directory changed while opening index"))?;
@@ -215,68 +225,44 @@ impl Session {
         rpc(&mut self.input, req)
     }
 
+    fn worker_root(&self) -> &Path {
+        let path = Path::new(std::ffi::OsStr::from_bytes(&self.relative));
+        self.root
+            .ancestors()
+            .nth(path.components().count())
+            .unwrap()
+    }
+
+    pub fn space(&self) -> io::Result<(u64, u64)> {
+        crate::scan::CheckedRoot::open(&self.root, self.identity)?.space()
+    }
+
     pub fn view(&mut self, query: &Query) -> io::Result<Option<View>> {
-        self.call(Request::View(query.clone()))
+        let mut view: Option<View> = self.call(Request::View(query.clone()))?;
+        if let Some(view) = &mut view {
+            (view.capacity, view.available) = self.space()?;
+        }
+        Ok(view)
     }
 
     pub fn collect(&mut self, ids: Vec<u32>) -> io::Result<Vec<Entry>> {
         self.call(Request::Collect(ids))
     }
 
-    pub fn refresh_after_delete(&mut self) -> io::Result<()> {
-        if self.status()? == State::Ready {
-            self.refresh()?;
-            return Ok(());
-        }
-        // Chase an earlier refresh on another connection without changing visible IDs.
-        let peer = self.input.get_ref().peer_addr()?;
-        let socket = peer
-            .as_pathname()
-            .ok_or_else(|| io::Error::other("missing index socket"))?;
-        let mut input = BufReader::new(UnixStream::connect(socket)?);
-        if !rpc::<bool>(
-            &mut input,
-            Request::Open {
-                relative: self.relative.clone(),
-                identity: self.identity,
-                exact: false,
-            },
-        )? {
-            return Err(io::Error::other("folder no longer indexed"));
-        }
-        self.renewal = Some(Renewal {
-            input,
-            started: false,
-        });
-        self.status()?;
-        Ok(())
-    }
-
-    fn state(&mut self, req: Request) -> io::Result<State> {
-        if let Some(renewal) = &mut self.renewal {
-            if rpc::<State>(&mut renewal.input, Request::Latest)? != State::Ready {
-                return Ok(State::Refreshing);
-            }
-            if !renewal.started {
-                rpc::<State>(&mut renewal.input, Request::Refresh)?;
-                renewal.started = true;
-                return Ok(State::Refreshing);
-            }
-            self.renewal = None;
-        }
-        self.call(req)
-    }
-
     pub fn refresh(&mut self) -> io::Result<State> {
-        self.state(Request::Refresh)
+        self.call(Request::Refresh)
     }
 
     pub fn status(&mut self) -> io::Result<State> {
-        self.state(Request::Status)
+        let state = self.call(Request::Status)?;
+        if matches!(state, State::Ready | State::Updated) && self.renewal_pending()? {
+            return Ok(State::Refreshing);
+        }
+        Ok(state)
     }
 
     pub fn latest(&mut self) -> io::Result<State> {
-        let state = self.state(Request::Latest)?;
+        let state = self.call(Request::Latest)?;
         if state != State::Scanning {
             self.pending = None;
             self.shown.clear();
