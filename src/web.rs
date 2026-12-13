@@ -221,8 +221,11 @@ fn handle(
                 Err(e) => return fail(request, 422, &e.to_string()),
             };
             let ticket = nonce()?;
-            let result =
-                serde_json::json!({ "ticket": ticket, "countdown_ms": COUNTDOWN.as_millis() });
+            let result = serde_json::json!({
+                "ticket": ticket,
+                "countdown_ms": COUNTDOWN.as_millis(),
+                "review": plan.review,
+            });
             browser.pending = Some((ticket, plan));
             return json(request, &result);
         }

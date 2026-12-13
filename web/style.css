@@ -310,6 +310,7 @@ dd { text-align: right; overflow-wrap: anywhere; }
 #delete-paths { list-style: none; padding: 0; margin: 0; }
 #delete-paths li { unicode-bidi: isolate; padding: 0; background: none; color: var(--fg); }
 #delete-paths li + li { margin-top: 3px; }
+#delete-paths .change { display: block; color: var(--gold); font: 13px/1.5 system-ui, sans-serif; }
 #delete-form {
   position: relative;
   display: grid;

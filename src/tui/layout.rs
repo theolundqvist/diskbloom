@@ -827,18 +827,26 @@ impl Layout {
         let end = x + w - pad;
         let left = x + pad;
         let total = bytes(m.amount);
+        let Some(Popup::Delete { plan, .. }) = &app.popup else {
+            return;
+        };
         let mut lines = 0;
-        let mut paths = [""; 8];
+        let mut paths = [("", INK); 8];
         let limit = paths.len().min(self.bottom - self.top - 2);
         for entry in &app.marks {
-            let mut rest = entry.path.as_str();
-            while !rest.is_empty() {
-                let (line, more) = split_at_width(rest, space);
-                if lines < app.scroll.saturating_add(limit) {
-                    paths[lines % limit] = line;
+            let change = plan.review.changes.get(&entry.id);
+            for (mut rest, color) in [
+                (entry.path.as_str(), INK),
+                (change.map_or("", String::as_str), GOLD),
+            ] {
+                while !rest.is_empty() {
+                    let (line, more) = split_at_width(rest, space);
+                    if lines < app.scroll.saturating_add(limit) {
+                        paths[lines % limit] = (line, color);
+                    }
+                    lines += 1;
+                    rest = more;
                 }
-                lines += 1;
-                rest = more;
             }
         }
         let rows = limit.min(lines);
@@ -884,13 +892,13 @@ impl Layout {
             c.right(end, head, space, &total, INK);
         }
         for i in 0..rows {
-            let s = paths[(app.scroll + i) % limit];
+            let (s, color) = paths[(app.scroll + i) % limit];
             let a = if on || !m.active() {
                 1.0
             } else {
                 ease((m.time() - 0.045 * (i + 1) as f32) / 0.15)
             };
-            c.text(left, head + 1 + i, space, s, BG.mix(INK, 0.28 + 0.68 * a));
+            c.text(left, head + 1 + i, space, s, BG.mix(color, 0.28 + 0.68 * a));
         }
         let confirm;
         let action = if on {

@@ -2,6 +2,7 @@ use super::os::{self, Directory, Mount};
 use crate::{model::Entry, session::Session};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read};
@@ -25,10 +26,17 @@ pub(crate) struct Outcome {
     pub message: String,
 }
 
+#[derive(Default, Serialize)]
+pub(crate) struct Review {
+    pub bytes: u64,
+    pub changes: HashMap<u32, String>,
+}
+
 pub(crate) struct Plan {
     ids: Vec<u32>,
     targets: Vec<Target>,
     mount: Mount,
+    pub review: Review,
     pub expires: Instant,
     pub deadline: Option<Instant>,
 }
@@ -54,7 +62,7 @@ struct Stamp {
 }
 
 fn changed() -> io::Error {
-    io::Error::other("Selection changed. Refresh and review it again.")
+    io::Error::other("Files changed during review. Stop any writers and press D to review again.")
 }
 
 fn protected(path: &Path) -> bool {
@@ -95,7 +103,7 @@ fn protected(path: &Path) -> bool {
         || std::env::current_dir().is_ok_and(|cwd| cwd.starts_with(path))
 }
 
-fn stamp(fd: &OwnedFd, name: &CStr, mount: Mount) -> io::Result<Stamp> {
+fn inspect(fd: &OwnedFd, name: &CStr, mount: Mount) -> io::Result<os::Inspection> {
     let s = os::inspect::<false>(fd.as_raw_fd(), name)?;
     if s.meta.mount != mount {
         return Err(io::Error::other("Selection crosses a mount point"));
@@ -108,19 +116,50 @@ fn stamp(fd: &OwnedFd, name: &CStr, mount: Mount) -> io::Result<Stamp> {
             "Protected: another owner or a special file",
         ));
     }
-    Ok(Stamp {
+    Ok(s)
+}
+
+fn stamp(s: &os::Inspection) -> Stamp {
+    Stamp {
         inode: s.meta.inode,
         size: s.size,
         time: (s.meta.modified, s.nanos),
-        kind,
-    })
+        kind: s.stamp.kind,
+    }
 }
 
 #[derive(Default)]
 struct Totals {
+    bytes: u64,
     files: u64,
     dirs: u64,
     modified: u64,
+}
+
+impl Review {
+    fn include(&mut self, entry: &Entry, totals: Totals) {
+        self.bytes = self.bytes.saturating_add(totals.bytes);
+        let files = totals.files - u64::from(!entry.dir);
+        let dirs = totals.dirs - u64::from(entry.dir);
+        let mut changes = Vec::new();
+        for (old, now, noun) in [(entry.files, files, "file"), (entry.dirs, dirs, "folder")] {
+            if old != now {
+                let plural = if now == 1 { "" } else { "s" };
+                changes.push(format!("{old} → {now} {noun}{plural}"));
+            }
+        }
+        if totals.bytes != entry.bytes {
+            changes.push(format!("{} allocated", crate::tui::bytes(totals.bytes)));
+        }
+        let note = if !changes.is_empty() {
+            format!("Updated since scan · {}", changes.join(" · "))
+        } else if totals.modified != entry.modified {
+            "Edited since scan".to_owned()
+        } else {
+            return;
+        };
+        self.changes.insert(entry.id, note);
+    }
 }
 
 impl Member {
@@ -129,12 +168,17 @@ impl Member {
         name: &CStr,
         mount: Mount,
         totals: &mut Totals,
+        links: &mut HashSet<u64>,
         depth: usize,
     ) -> io::Result<Self> {
         if depth > 256 {
             return Err(io::Error::other("Folder too deep to remove safely"));
         }
-        let stamp = stamp(parent, name, mount)?;
+        let item = inspect(parent, name, mount)?;
+        let stamp = stamp(&item);
+        if item.meta.dir || !item.meta.linked || links.insert(stamp.inode) {
+            totals.bytes = totals.bytes.saturating_add(item.meta.bytes);
+        }
         let mut children = Vec::new();
         totals.modified = totals.modified.max(stamp.time.0);
         if stamp.kind == libc::S_IFDIR {
@@ -143,7 +187,7 @@ impl Member {
             let mut reader = Directory::from_fd(fd.try_clone()?)?;
             while let Some(child) = reader.next()? {
                 if child != c"." && child != c".." {
-                    children.push(Self::snapshot(&fd, child, mount, totals, depth + 1)?);
+                    children.push(Self::snapshot(&fd, child, mount, totals, links, depth + 1)?);
                 }
             }
         } else {
@@ -157,7 +201,7 @@ impl Member {
     }
 
     fn visit(&self, parent: &OwnedFd, mount: Mount, remove: bool) -> io::Result<()> {
-        if stamp(parent, &self.name, mount)? != self.stamp {
+        if stamp(&inspect(parent, &self.name, mount)?) != self.stamp {
             return Err(changed());
         }
         let dir = self.stamp.kind == libc::S_IFDIR;
@@ -166,7 +210,7 @@ impl Member {
             for child in &self.children {
                 child.visit(&fd, mount, remove)?;
             }
-            if remove && stamp(parent, &self.name, mount)?.inode != self.stamp.inode {
+            if remove && inspect(parent, &self.name, mount)?.meta.inode != self.stamp.inode {
                 return Err(changed());
             }
         }
@@ -181,7 +225,13 @@ impl Member {
 }
 
 impl Target {
-    fn prepare(entry: Entry, root: &Path, mount: Mount) -> io::Result<Self> {
+    fn prepare(
+        entry: Entry,
+        root: &Path,
+        mount: Mount,
+        review: &mut Review,
+        links: &mut HashSet<u64>,
+    ) -> io::Result<Self> {
         let path = Path::new(&entry.path);
         if entry.id == 0 || !path.starts_with(root) || protected(path) {
             return Err(io::Error::other(format!("Protected: {}", entry.path)));
@@ -195,13 +245,11 @@ impl Target {
         let parent = os::open_root(path.parent().ok_or_else(changed)?)?;
         let name = CString::new(path.file_name().ok_or_else(changed)?.as_bytes())?;
         let mut totals = Totals::default();
-        let tree = Member::snapshot(&parent, &name, mount, &mut totals, 0)?;
-        if totals.files != entry.files + u64::from(!entry.dir)
-            || totals.dirs != entry.dirs + u64::from(entry.dir)
-            || totals.modified != entry.modified
-        {
+        let tree = Member::snapshot(&parent, &name, mount, &mut totals, links, 0)?;
+        if (tree.stamp.kind == libc::S_IFDIR) != entry.dir {
             return Err(changed());
         }
+        review.include(&entry, totals);
         Ok(Self {
             parent: os::metadata(&parent)?.inode,
             entry,
@@ -224,14 +272,17 @@ impl Plan {
     pub(crate) fn prepare(scan: &mut Session, ids: &[u32]) -> io::Result<Self> {
         let entries = scan.check_saved(ids)?;
         let mount = os::metadata(&os::open_root(scan.root())?)?.mount;
+        let mut review = Review::default();
+        let mut links = HashSet::new();
         let targets = entries
             .into_iter()
-            .map(|e| Target::prepare(e, scan.root(), mount))
+            .map(|e| Target::prepare(e, scan.root(), mount, &mut review, &mut links))
             .collect::<io::Result<Vec<_>>>()?;
         Ok(Self {
             ids: ids.to_vec(),
             targets,
             mount,
+            review,
             expires: Instant::now() + Duration::from_secs(600),
             deadline: None,
         })

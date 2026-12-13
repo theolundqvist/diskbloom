@@ -509,8 +509,7 @@ impl<'a> App<'a> {
                 } else {
                     self.chart.highlight(&ids);
                 }
-                self.motion
-                    .play(Phase::Review, self.marks.iter().map(|m| m.bytes).sum());
+                self.motion.play(Phase::Review, plan.review.bytes);
                 self.review = false;
                 self.mode = Mode::Split;
                 Popup::Delete { plan, drawn: false }

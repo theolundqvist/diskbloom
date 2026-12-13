@@ -1,10 +1,10 @@
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 use std::{fs, thread};
 use tempfile::tempdir;
 
@@ -140,6 +140,78 @@ fn saved_paths_survive_reindex_but_not_replacement_and_clear_does_not_delete() {
         serde_json::json!([])
     );
     assert_eq!(fs::read_to_string(path).unwrap(), "new file");
+}
+
+#[test]
+fn review_uses_live_contents_even_when_a_nested_edit_is_newer_than_the_map() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("work");
+    let folder = root.join("archive");
+    let nested = folder.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let file = nested.join("existing");
+    fs::write(&file, [1; 8192]).unwrap();
+    fs::write(root.join("keep"), "outside the selection").unwrap();
+    let browser = Browser::open(&root);
+    let id = browser.save("archive");
+    let indexed = browser.completed_view();
+    let before = indexed["current"]["modified"].as_u64().unwrap();
+    fs::File::open(&file)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(before + 60))
+        .unwrap();
+    let plan = browser.request("POST", &format!("prepare?ids={id}"), 200);
+    assert_eq!(
+        plan["review"]["changes"][id.to_string()],
+        "Edited since scan"
+    );
+    assert_eq!(browser.completed_view()["current"]["modified"], before);
+    let delete = browser.confirm_path(plan["ticket"].as_str().unwrap());
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(browser.request("POST", &delete, 200)["success"], true);
+    assert!(!folder.exists());
+    assert_eq!(
+        fs::read_to_string(root.join("keep")).unwrap(),
+        "outside the selection"
+    );
+}
+
+#[test]
+fn review_recounts_new_files_and_counts_shared_allocation_once() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("work");
+    let folder = root.join("archive");
+    fs::create_dir_all(&folder).unwrap();
+    let file = root.join("existing");
+    fs::write(&file, [1; 8192]).unwrap();
+    let browser = Browser::open(&root);
+    let view = browser.completed_view();
+    let ids = view["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    browser.request("POST", &format!("saved?ids={ids}"), 200);
+    let added = folder.join("added");
+    fs::write(&added, [2; 16384]).unwrap();
+    fs::hard_link(&file, folder.join("also existing")).unwrap();
+    let plan = browser.request("POST", &format!("prepare?ids={ids}"), 200);
+    let allocated: u64 = [&file, &folder, &added]
+        .iter()
+        .map(|p| fs::metadata(p).unwrap().blocks() * 512)
+        .sum();
+    assert_eq!(plan["review"]["bytes"], allocated);
+    let archive = view["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "archive")
+        .unwrap();
+    let change = &plan["review"]["changes"][archive["id"].to_string()];
+    assert!(change.as_str().unwrap().contains("0 → 2 files"));
+    assert!(added.exists());
 }
 
 #[test]

@@ -316,7 +316,7 @@ const map = (() => {
     const picking = phase === 'pick' || phase === 'undo';
     const locked = !picking && phase !== 'cancel';
     const amount = picking ? (phase === 'pick' ? '+' : '−') + size(value) :
-      size(entries.reduce((sum, entry) => sum + entry.bytes, 0));
+      size(deletion?.review?.bytes ?? entries.reduce((sum, entry) => sum + entry.bytes, 0));
     const deadline = phase === 'drain' ? value : 0;
     const duration = deadline ? deletion.duration : durations[phase];
     const start = deadline ? deadline - duration : performance.now();
@@ -1250,13 +1250,19 @@ async function beginDelete() {
   await Promise.all(writes);
   if (deletion !== task) return;
   if (!collected.length) return cancelDelete();
-  const total = collected.reduce((sum, entry) => sum + entry.bytes, 0);
-  $('delete-summary').textContent = `${count(collected.length, 'item')} · ${size(total)} selected`;
-  $('delete-paths').replaceChildren(...collected.map(entry => el('li', 'path', entry.path)));
-  $('delete-paths').parentElement.scrollTop = 0;
   try {
     const plan = await api('prepare', { ids: ids() }, { post: true, signal: task.controller.signal });
     if (deletion !== task) return;
+    task.review = plan.review;
+    $('delete-summary').textContent = `${count(collected.length, 'item')} · ${size(plan.review.bytes)} selected`;
+    $('delete-paths').replaceChildren(...collected.map(entry => {
+      const row = el('li', 'path', entry.path);
+      const change = plan.review.changes[entry.id];
+      if (change) row.append(el('span', 'change', change));
+      return row;
+    }));
+    $('delete-paths').parentElement.scrollTop = 0;
+    map.tide('review', collected);
     task.ticket = plan.ticket;
     task.duration = plan.countdown_ms;
     $('start-delete').textContent = `Delete in ${task.duration / 1000}s`;
