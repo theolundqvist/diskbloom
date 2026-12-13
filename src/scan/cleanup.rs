@@ -3,12 +3,12 @@ use crate::{model::Entry, session::Session};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub(crate) const COUNTDOWN: Duration = Duration::from_secs(3);
@@ -102,20 +102,47 @@ fn protected(path: &Path) -> bool {
         || std::env::current_dir().is_ok_and(|cwd| cwd.starts_with(path))
 }
 
-fn inspect(fd: &OwnedFd, name: &CStr, mount: Mount) -> io::Result<os::Inspection> {
-    let s = os::inspect::<false>(fd.as_raw_fd(), name)?;
-    if s.meta.mount != mount {
-        return Err(io::Error::other("Selection crosses a mount point"));
+struct Walk {
+    mount: Mount,
+    directory: PathBuf,
+}
+
+impl Walk {
+    fn open(path: &Path, mount: Mount) -> io::Result<(Self, OwnedFd)> {
+        let directory = path.parent().ok_or_else(changed)?;
+        let fd = os::open_root(directory)?;
+        Ok((
+            Self {
+                mount,
+                directory: directory.to_owned(),
+            },
+            fd,
+        ))
     }
-    let kind = s.stamp.kind;
-    if s.owner != unsafe { libc::geteuid() }
-        || !matches!(kind, libc::S_IFDIR | libc::S_IFREG | libc::S_IFLNK)
-    {
-        return Err(io::Error::other(
-            "Protected: another owner or a special file",
-        ));
+
+    fn inspect(&self, fd: &OwnedFd, name: &CStr) -> io::Result<os::Inspection> {
+        let s = os::inspect::<false>(fd.as_raw_fd(), name)?;
+        let reason = if s.meta.mount != self.mount {
+            "The selection crosses a mount point.".to_owned()
+        } else if s.owner != unsafe { libc::geteuid() } {
+            format!("This item belongs to another user (UID {}).", s.owner)
+        } else {
+            let kind = match s.stamp.kind {
+                libc::S_IFDIR | libc::S_IFREG | libc::S_IFLNK => return Ok(s),
+                libc::S_IFSOCK => "Unix socket",
+                libc::S_IFIFO => "named pipe",
+                libc::S_IFCHR => "character device",
+                libc::S_IFBLK => "block device",
+                _ => "special file",
+            };
+            format!("This {kind} is protected.")
+        };
+        let path = self.directory.join(OsStr::from_bytes(name.to_bytes()));
+        Err(io::Error::other(format!(
+            "{reason}\n{}\nCollect other items separately.",
+            super::display(path.as_os_str().as_bytes())
+        )))
     }
-    Ok(s)
 }
 
 fn stamp(s: &os::Inspection) -> Stamp {
@@ -165,7 +192,7 @@ impl Member {
     fn snapshot(
         parent: &OwnedFd,
         name: &CStr,
-        mount: Mount,
+        walk: &mut Walk,
         totals: &mut Totals,
         links: &mut HashSet<u64>,
         depth: usize,
@@ -173,7 +200,7 @@ impl Member {
         if depth > 256 {
             return Err(io::Error::other("Folder too deep to remove safely"));
         }
-        let item = inspect(parent, name, mount)?;
+        let item = walk.inspect(parent, name)?;
         let stamp = stamp(&item);
         if item.meta.dir || !item.meta.linked || links.insert(stamp.inode) {
             totals.bytes = totals.bytes.saturating_add(item.meta.bytes);
@@ -182,13 +209,15 @@ impl Member {
         totals.modified = totals.modified.max(stamp.time.0);
         if stamp.kind == libc::S_IFDIR {
             totals.dirs += 1;
-            let fd = os::child(parent, name, mount, stamp.inode)?;
+            let fd = os::child(parent, name, walk.mount, stamp.inode)?;
             let mut reader = Directory::from_fd(fd.try_clone()?)?;
+            walk.directory.push(OsStr::from_bytes(name.to_bytes()));
             while let Some(child) = reader.next()? {
                 if child != c"." && child != c".." {
-                    children.push(Self::snapshot(&fd, child, mount, totals, links, depth + 1)?);
+                    children.push(Self::snapshot(&fd, child, walk, totals, links, depth + 1)?);
                 }
             }
+            walk.directory.pop();
         } else {
             totals.files += 1;
         }
@@ -199,17 +228,19 @@ impl Member {
         })
     }
 
-    fn visit(&self, parent: &OwnedFd, mount: Mount, remove: bool) -> io::Result<()> {
-        if stamp(&inspect(parent, &self.name, mount)?) != self.stamp {
+    fn visit(&self, parent: &OwnedFd, walk: &mut Walk, remove: bool) -> io::Result<()> {
+        if stamp(&walk.inspect(parent, &self.name)?) != self.stamp {
             return Err(changed());
         }
         let dir = self.stamp.kind == libc::S_IFDIR;
         if dir {
-            let fd = os::child(parent, &self.name, mount, self.stamp.inode)?;
+            let fd = os::child(parent, &self.name, walk.mount, self.stamp.inode)?;
+            walk.directory.push(OsStr::from_bytes(self.name.to_bytes()));
             for child in &self.children {
-                child.visit(&fd, mount, remove)?;
+                child.visit(&fd, walk, remove)?;
             }
-            if remove && inspect(parent, &self.name, mount)?.meta.inode != self.stamp.inode {
+            walk.directory.pop();
+            if remove && walk.inspect(parent, &self.name)?.meta.inode != self.stamp.inode {
                 return Err(changed());
             }
         }
@@ -242,10 +273,10 @@ impl Target {
                 entry.path
             )));
         }
-        let parent = os::open_root(path.parent().ok_or_else(changed)?)?;
+        let (mut walk, parent) = Walk::open(path, mount)?;
         let name = CString::new(path.file_name().ok_or_else(changed)?.as_bytes())?;
         let mut totals = Totals::default();
-        let tree = Member::snapshot(&parent, &name, mount, &mut totals, links, 0)?;
+        let tree = Member::snapshot(&parent, &name, &mut walk, &mut totals, links, 0)?;
         if (tree.stamp.kind == libc::S_IFDIR) != entry.dir {
             return Err(changed());
         }
@@ -259,12 +290,12 @@ impl Target {
 
     fn visit(&self, mount: Mount, remove: bool) -> io::Result<()> {
         let path = Path::new(&self.entry.path);
-        let parent = os::open_root(path.parent().ok_or_else(changed)?)?;
+        let (mut walk, parent) = Walk::open(path, mount)?;
         let meta = os::metadata(&parent)?;
         if meta.inode != self.parent || meta.mount != mount {
             return Err(changed());
         }
-        self.tree.visit(&parent, mount, remove)
+        self.tree.visit(&parent, &mut walk, remove)
     }
 }
 

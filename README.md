@@ -74,6 +74,8 @@ The chart and ranked list stay linked. Follow a large slice, search recursively 
 
 **Delete frees space.** Press `d` or choose Delete. Review the paths and current total, including any changes since the scan. Deleting a folder includes its current contents. Press Enter or choose **Delete in 3s** to confirm. Esc cancels during the countdown.
 
+If review finds an item owned by another user, a special file such as a socket, or a mount boundary, it stops before deleting anything and shows the path. Remove the containing folder from the collector and select only the items you want to delete.
+
 **After zero, deletion is permanent and runs in the background.** You can keep browsing or quit. Reopen the same folder to see the result. Stop writers first: changes can block deletion or interrupt cleanup. Remaining items stay in the collector. Free space updates independently of the map and may reflect unrelated disk activity.
 
 Set `DISKBLOOM_REDUCE_MOTION=1` to skip terminal animations. The browser follows the system’s reduced motion preference. Neither changes the cancellation window.

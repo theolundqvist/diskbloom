@@ -85,7 +85,7 @@ impl Browser {
         if matches!(status, 200 | 202) {
             serde_json::from_str(body).unwrap()
         } else {
-            Value::Null
+            Value::String(body.to_owned())
         }
     }
 
@@ -157,6 +157,33 @@ fn saved_paths_survive_reindex_but_not_replacement_and_clear_does_not_delete() {
         serde_json::json!([])
     );
     assert_eq!(fs::read_to_string(path).unwrap(), "new file");
+}
+
+#[test]
+fn review_names_the_protected_descendant_and_keeps_the_selection() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("work");
+    let archive = root.join("archive");
+    let nested = archive.join("services/state");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(archive.join("keep"), "untouched").unwrap();
+    let socket = tmp.path().join("socket");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    fs::rename(socket, nested.join("control\nsocket")).unwrap();
+    let browser = Browser::open(&root);
+    let id = browser.save("archive");
+    let error = browser.request("POST", &format!("prepare?ids={id}"), 422);
+    let error = error.as_str().unwrap();
+    assert!(error.contains("Unix socket"), "{error}");
+    assert!(
+        error.contains(r"/archive/services/state/control\nsocket"),
+        "{error}"
+    );
+    assert_eq!(browser.request("GET", "saved", 200)[0]["name"], "archive");
+    assert_eq!(
+        fs::read_to_string(archive.join("keep")).unwrap(),
+        "untouched"
+    );
 }
 
 #[test]
