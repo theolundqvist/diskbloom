@@ -1,3 +1,5 @@
+mod timeline;
+
 use super::{Folder, Index, append_display};
 use crate::model::{Entry, Query, View};
 use std::cmp::Ordering;
@@ -12,6 +14,7 @@ const MAX_PAGE: usize = 500;
 pub(super) struct Cache {
     root: u32,
     listing: Listing,
+    timeline: Option<timeline::Timeline>,
     chart: HashMap<u32, Largest>,
 }
 
@@ -47,13 +50,25 @@ impl Cache {
                 ..Self::default()
             };
         }
-        self.listing.fill(index, dir, q, view);
+        let preview = if q.timeline {
+            self.timeline
+                .get_or_insert_default()
+                .preview(index, dir, q, view)
+        } else {
+            self.timeline = None;
+            None
+        };
+        if preview.is_none() {
+            self.listing.fill(index, dir, q, view);
+        }
         let bytes = view.matched_bytes.unwrap_or(view.current.bytes);
         if q.depth == 0 || bytes == 0 {
             return;
         }
         let listing = &self.listing;
-        let prefix = if let Some(age) = &listing.age {
+        let prefix = if let Some(roots) = &preview {
+            Some(roots.as_slice())
+        } else if let Some(age) = &listing.age {
             Some(age.largest.as_slice())
         } else {
             (listing.term.is_empty()
@@ -399,22 +414,35 @@ fn largest(index: &Index, dir: &Folder, min: u64) -> Largest {
 }
 
 fn top(index: &Index, candidates: impl Iterator<Item = u32>, min: u64) -> Vec<u32> {
-    let cmp = |&a: &u32, &b: &u32| Order::default().compare(index, a, b);
+    best(
+        index,
+        candidates.filter(|&id| index.bytes(id) >= min),
+        Order::default(),
+        MAX_SIBLINGS,
+    )
+}
+
+fn trim(index: &Index, ids: &mut Vec<u32>, order: Order, limit: usize) {
+    if ids.len() > limit {
+        ids.select_nth_unstable_by(limit, |&a, &b| order.compare(index, a, b));
+        ids.truncate(limit);
+    }
+}
+
+fn best(
+    index: &Index,
+    candidates: impl Iterator<Item = u32>,
+    order: Order,
+    limit: usize,
+) -> Vec<u32> {
     let mut ids = Vec::new();
     for id in candidates {
-        if index.bytes(id) < min {
-            continue;
-        }
         ids.push(id);
-        if ids.len() == 4 * MAX_SIBLINGS {
-            ids.select_nth_unstable_by(MAX_SIBLINGS, cmp);
-            ids.truncate(MAX_SIBLINGS);
+        if ids.len() == 4 * limit {
+            trim(index, &mut ids, order, limit);
         }
     }
-    if ids.len() > MAX_SIBLINGS {
-        ids.select_nth_unstable_by(MAX_SIBLINGS, cmp);
-        ids.truncate(MAX_SIBLINGS);
-    }
-    ids.sort_unstable_by(cmp);
+    trim(index, &mut ids, order, limit);
+    ids.sort_unstable_by(|&a, &b| order.compare(index, a, b));
     ids
 }

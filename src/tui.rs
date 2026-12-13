@@ -2,6 +2,7 @@ mod chart;
 mod layout;
 mod motion;
 mod paint;
+mod timeline;
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +28,7 @@ pub(crate) use layout::bytes;
 use layout::{Layout, Zones};
 use motion::{Motion, Phase};
 use paint::Canvas;
+use timeline::Timeline;
 
 const SORTS: [&str; 4] = ["size", "name", "modified", "files"];
 const REFRESH: Duration = Duration::from_millis(180);
@@ -48,6 +50,7 @@ enum Hit {
     Go(u32),
     Key(KeyCode),
     Seek(usize),
+    Day(u32),
 }
 
 enum Popup {
@@ -135,6 +138,7 @@ struct App<'a> {
     hover: Option<Hit>,
     mode: Mode,
     editing: Option<usize>,
+    timeline: Option<Timeline>,
     pending_g: Option<Instant>,
     manager: Option<&'static str>,
     marks: Vec<Entry>,
@@ -176,6 +180,7 @@ impl<'a> App<'a> {
             hover: None,
             mode: Mode::Split,
             editing: None,
+            timeline: None,
             pending_g: None,
             manager: crate::desktop::manager(),
             marks: Vec::new(),
@@ -1009,6 +1014,7 @@ impl<'a> App<'a> {
         let result = self.outcome.as_ref()?;
         (self.notice.is_none()
             && self.editing.is_none()
+            && self.timeline.is_none()
             && self.popup.is_none()
             && self.anchor.is_none()
             && (result.pending || result.until.is_some()))
@@ -1163,6 +1169,19 @@ impl<'a> App<'a> {
             return Ok(());
         }
         let pending_g = self.pending_g.take();
+        if key.modifiers == KeyModifiers::CONTROL && key.code == Char('c') {
+            self.quit = true;
+            return Ok(());
+        }
+        if self.timeline.is_some() {
+            if key.modifiers.is_empty()
+                && !(key.kind == KeyEventKind::Repeat
+                    && matches!(key.code, Enter | Char('f' | 'x')))
+            {
+                self.timeline_key(key.code)?;
+            }
+            return Ok(());
+        }
         if key.kind == KeyEventKind::Repeat
             && (self.reviewing_delete()
                 || (self.editing.is_none()
@@ -1171,7 +1190,7 @@ impl<'a> App<'a> {
                         key.code,
                         Backspace
                             | Char('v' | 'V' | 'd' | 'D' | 'x' | 'X' | 'c' | 'C')
-                            | Char('g' | 'o' | 'y' | 'Y')
+                            | Char('f' | 'g' | 'o' | 'y' | 'Y')
                     )))
         {
             return Ok(());
@@ -1189,9 +1208,7 @@ impl<'a> App<'a> {
         }
         self.arrival = None;
         self.notice = None;
-        if key.modifiers == KeyModifiers::CONTROL && key.code == Char('c') {
-            self.quit = true;
-        } else if self.editing.is_some() {
+        if self.editing.is_some() {
             self.edit(key)?;
         } else if key.modifiers == KeyModifiers::CONTROL && self.popup.is_none() {
             let half = (self.page / 2).max(1) as isize;
@@ -1272,7 +1289,7 @@ impl<'a> App<'a> {
                     self.anchor = None;
                     return Ok(());
                 }
-                Char('d' | 'D' | 'x' | 'X' | ' ') => return Ok(()),
+                Char('d' | 'D' | 'x' | 'X' | 'f' | ' ') => return Ok(()),
                 Backspace | Up | Down | PageUp | PageDown | Home | End | Char('G' | 'j' | 'k') => {}
                 _ => self.anchor = None,
             }
@@ -1364,6 +1381,7 @@ impl<'a> App<'a> {
             Char('R') => {
                 self.update(true)?;
             }
+            Char('f') => self.open_timeline()?,
             Char('/') => {
                 if self.mode == Mode::Chart {
                     self.mode = Mode::Split;
@@ -1436,6 +1454,9 @@ impl<'a> App<'a> {
     fn mouse(&mut self, mouse: MouseEvent, zones: &Zones) -> io::Result<bool> {
         use MouseEventKind::*;
         let hit = zones.pick(mouse.column as usize, mouse.row as usize, self);
+        if self.timeline.is_some() {
+            return self.timeline_mouse(mouse, hit, zones);
+        }
         if self.reviewing_delete() {
             match mouse.kind {
                 ScrollUp => self.move_by(-1),
@@ -1512,7 +1533,7 @@ impl<'a> App<'a> {
                 Some(Hit::Go(id)) => self.visit(id)?,
                 Some(Hit::Up) => self.parent()?,
                 Some(Hit::Key(key)) => self.command(key)?,
-                None => {}
+                Some(Hit::Day(_)) | None => {}
             }
             self.hover = None;
         }
@@ -1604,15 +1625,21 @@ pub fn run(scan: &mut Session, older_than: Option<u32>) -> io::Result<()> {
     while !app.quit && !STOP.load(Ordering::Relaxed) {
         let now = Instant::now();
         dirty |= app.start_due() || app.poll_review();
+        let preview = app.preview_at();
+        if preview.is_some_and(|at| now >= at) {
+            app.preview_days()?;
+            dirty = true;
+        }
         if now >= refresh {
             if app.reviewing_delete() {
                 dirty |= app.deadline().is_some();
             } else if app.deleting && app.poll_cleanup() {
                 dirty = true;
-            } else if app.view.scanning && app.anchor.is_none() {
+            } else if app.view.scanning && app.anchor.is_none() && preview.is_none() {
                 app.refresh()?;
                 dirty = true;
             } else if app.anchor.is_none()
+                && app.timeline.is_none()
                 && app.motion.phase != Phase::Done
                 && matches!(app.state, State::Refreshing | State::Updated)
             {
@@ -1648,7 +1675,7 @@ pub fn run(scan: &mut Session, older_than: Option<u32>) -> io::Result<()> {
             app.notice = None;
             dirty = true;
         }
-        if dirty {
+        if dirty && app.preview_at().is_none() {
             app.wide = metrics.w >= 72 && metrics.h >= 17;
             app.motion.next =
                 Instant::now() + Duration::from_millis(if app.pixels { 42 } else { 30 });
@@ -1703,7 +1730,9 @@ pub fn run(scan: &mut Session, older_than: Option<u32>) -> io::Result<()> {
         let mut wake = app
             .deadline()
             .map_or(refresh, |deadline| deadline.min(refresh));
-        if drawing {
+        if let Some(at) = app.preview_at() {
+            wake = wake.min(at);
+        } else if drawing {
             wake = wake.min(app.motion.next);
         }
         if matches!(app.popup, Some(Popup::Preparing { .. })) {
@@ -1732,6 +1761,7 @@ pub fn run(scan: &mut Session, older_than: Option<u32>) -> io::Result<()> {
         match event {
             Event::Key(key) => app.key(key)?,
             Event::Mouse(mouse) => dirty = app.mouse(mouse, &zones)?,
+            Event::Paste(text) if app.timeline.is_some() => app.paste_days(&text),
             Event::Paste(text) if app.editing.is_some() => {
                 let pos = app.editing.as_mut().unwrap();
                 let insert: String = text.chars().filter(|c| !c.is_control()).collect();
@@ -1741,6 +1771,7 @@ pub fn run(scan: &mut Session, older_than: Option<u32>) -> io::Result<()> {
             }
             Event::Resize(_, _) => {
                 metrics = layout::Metrics::read()?;
+                zones.reset();
                 if let Some(Popup::Delete { drawn, .. }) = &mut app.popup {
                     *drawn = false;
                     if (metrics.w < 22 || metrics.h < 8) && app.deadline().is_some() {

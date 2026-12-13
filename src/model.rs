@@ -24,6 +24,7 @@ pub struct Query {
     pub sort: String,
     pub search: String,
     pub older_than: Option<u32>,
+    pub timeline: bool,
     pub focus: Option<u32>,
     #[serde(skip)]
     pub as_of: u64,
@@ -32,6 +33,7 @@ pub struct Query {
 impl Query {
     pub fn valid(&self) -> bool {
         self.older_than != Some(0)
+            && (!self.timeline || self.older_than.is_some())
             && (1..=500).contains(&self.limit)
             && (1..=6).contains(&self.depth)
             && self.offset <= u32::MAX as usize
@@ -52,6 +54,7 @@ impl Default for Query {
             sort: "size".into(),
             search: String::new(),
             older_than: None,
+            timeline: false,
             focus: None,
             as_of: crate::session::unix_time(),
         }
@@ -67,6 +70,8 @@ pub struct View {
     pub offset: usize,
     pub modified_before: Option<u64>,
     pub matched_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timeline: Vec<u64>,
     pub chart: Vec<Entry>,
     pub scanning: bool,
     pub scanned: u64,

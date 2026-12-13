@@ -232,6 +232,81 @@ fn age_filter_groups_only_wholly_old_folders_and_keeps_real_paths_across_pages()
 }
 
 #[test]
+fn timeline_tracks_allocated_bytes_as_whole_folders_split_into_older_matches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let now = 1_800_000_000;
+    let set_age = |name: &str, seconds| {
+        fs::File::open(root.join(name))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(now - seconds))
+            .unwrap();
+    };
+    fs::create_dir(root.join("pack")).unwrap();
+    fs::write(root.join("pack/clip"), [1; 32768]).unwrap();
+    fs::write(root.join("pack/pack-shot"), [2; 65536]).unwrap();
+    fs::write(root.join("today"), [3; 4096]).unwrap();
+    set_age("pack/clip", 90 * 86_400);
+    set_age("pack/pack-shot", 1_001 * 86_400 + 1);
+    set_age("pack", 10 * 86_400 + 1);
+    set_age("today", 0);
+    let bytes = |name: &str| fs::metadata(root.join(name)).unwrap().blocks() * 512;
+    let scan = scan(root);
+    let mut q = Query {
+        timeline: true,
+        as_of: now,
+        older_than: Some(10),
+        ..Query::default()
+    };
+    let folder = scan.view(&q).unwrap();
+    assert_eq!(folder.items[0].name, "pack");
+    assert_eq!(folder.timeline[0], bytes("today"));
+    assert_eq!(folder.timeline[10], bytes("pack"));
+    assert_eq!(folder.timeline[89], bytes("pack/clip"));
+    assert_eq!(folder.timeline[365], bytes("pack/pack-shot"));
+    assert_eq!(
+        folder.timeline[10..].iter().sum::<u64>(),
+        folder.items[0].bytes
+    );
+    for (days, count) in [
+        (11, 2),
+        (89, 2),
+        (90, 1),
+        (365, 1),
+        (730, 1),
+        (1002, 0),
+        (10, 1),
+    ] {
+        q.older_than = Some(days);
+        let preview = scan.view(&q).unwrap();
+        assert_eq!(preview.total, count);
+        assert_eq!(preview.timeline, folder.timeline);
+        assert_eq!(
+            preview.matched_bytes,
+            Some(preview.items.iter().map(|e| e.bytes).sum())
+        );
+        assert_eq!(
+            preview.chart.iter().map(|e| e.id).collect::<Vec<_>>(),
+            preview.items.iter().map(|e| e.id).collect::<Vec<_>>()
+        );
+    }
+    q.search = "PACK".into();
+    let named = scan.view(&q).unwrap();
+    assert_eq!(named.timeline[10], bytes("pack") + bytes("pack/clip"));
+    assert_eq!(named.timeline[89], 0);
+    q.older_than = Some(11);
+    assert_eq!(scan.view(&q).unwrap().items[0].name, "pack-shot");
+    q.search.clear();
+    q.id = folder.items[0].id;
+    let inside = scan.view(&q).unwrap();
+    assert_eq!(inside.total, 2);
+    assert_eq!(
+        inside.timeline.iter().sum::<u64>(),
+        bytes("pack/clip") + bytes("pack/pack-shot")
+    );
+}
+
+#[test]
 fn parallel_listings_keep_search_scoped_and_count_shared_blocks_once() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

@@ -45,12 +45,21 @@ impl Metrics {
 pub(super) struct Zones {
     regions: Vec<(Rect, Hit)>,
     plot: Option<Geometry>,
+    track: Option<Rect>,
 }
 
 impl Zones {
     pub fn reset(&mut self) {
         self.regions.clear();
         self.plot = None;
+        self.track = None;
+    }
+
+    pub(super) fn day(&self, x: usize) -> Option<u32> {
+        let track = self.track?;
+        let span = track.w - 2;
+        let col = x.saturating_sub(track.x).min(span);
+        Some(((col * 365 + span / 2) / span).max(1) as u32)
     }
 
     fn add(&mut self, x: usize, y: usize, w: usize, action: Hit) {
@@ -68,6 +77,10 @@ impl Zones {
             .rev()
             .find(|(rect, _)| rect.contains(x, y))
             .map(|(_, hit)| *hit)
+            .or_else(|| {
+                self.track.filter(|r| r.contains(x, y))?;
+                self.day(x).map(Hit::Day)
+            })
             .or_else(|| self.plot?.hit(app.plot_chart(), x, y))?;
         match (hit, &app.release) {
             (Hit::Arc(slot), Some(old)) => old.live_slot(slot, &app.chart).map(Hit::Arc),
@@ -85,6 +98,7 @@ pub(super) struct Layout {
     footer: usize,
     chart: Option<Rect>,
     list: Option<Rect>,
+    timeline: Option<Rect>,
     first: usize,
     rows: usize,
     detail: Option<usize>,
@@ -117,9 +131,9 @@ impl Layout {
         };
         let chart_ok =
             !app.review && (app.popup.is_none() || app.reviewing_delete()) && w >= 28 && h >= 13;
-        let (chart, list) = if chart_ok && app.mode == Mode::Chart {
+        let (chart, list) = if chart_ok && app.mode == Mode::Chart && app.timeline.is_none() {
             (Some(body), None)
-        } else if chart_ok && app.mode == Mode::Split && app.wide {
+        } else if chart_ok && app.mode != Mode::List && app.wide {
             let mid = (w * 57 / 100).min(w - pad - 33);
             let gap = if w >= 100 { 3 } else { 2 };
             let left = Rect {
@@ -135,6 +149,14 @@ impl Layout {
         } else {
             (None, Some(body))
         };
+        let timeline = app.timeline.as_ref().map(|_| {
+            let y = top + usize::from(chart.is_none() && h >= 11);
+            Rect {
+                y,
+                h: (6 + usize::from(h >= 25)).min(bottom.saturating_sub(y + 1)),
+                ..list.unwrap()
+            }
+        });
         let detail = (!app.review && (chart.is_some() || h >= 19)).then_some(
             top + if chart.is_none() {
                 1 + usize::from(spacious)
@@ -142,7 +164,9 @@ impl Layout {
                 0
             },
         );
-        let first = if app.review {
+        let first = if let Some(panel) = timeline {
+            panel.y + panel.h
+        } else if app.review {
             top + if spacious {
                 6
             } else if h >= 15 {
@@ -170,6 +194,7 @@ impl Layout {
             footer,
             chart,
             list,
+            timeline,
             first,
             rows,
             detail,
@@ -202,7 +227,8 @@ impl Layout {
         if app.popup.is_some() && !app.reviewing_delete() {
             self.popup(app, c, zones);
         } else {
-            if !app.review {
+            if !app.review && (self.chart.is_some() || self.timeline.is_none_or(|t| t.y > self.top))
+            {
                 self.crumbs(app, c, zones);
             }
             if let Some(area) = self.chart {
@@ -216,10 +242,12 @@ impl Layout {
                     }
                 }
                 let crown = deleting && self.detail.is_some() && self.first >= self.top + 6;
-                if !crown && let Some(y) = self.detail {
-                    self.stats(app, c, zones, area, y);
+                if self.timeline.is_none() {
+                    if !crown && let Some(y) = self.detail {
+                        self.stats(app, c, zones, area, y);
+                    }
+                    self.list_head(app, c, zones, area);
                 }
-                self.list_head(app, c, zones, area);
                 self.items(app, c, zones, area);
                 if deleting {
                     zones.reset();
@@ -227,6 +255,10 @@ impl Layout {
                 } else {
                     self.collector(app, c, zones, area);
                 }
+            }
+            if let Some(panel) = self.timeline {
+                zones.reset();
+                self.timeline_panel(app, c, zones, panel);
             }
         }
         if app.reviewing_delete() {
@@ -351,12 +383,16 @@ impl Layout {
         let y = self.top;
         let mut x = area.x;
         let mut end = area.x + area.w;
-        if let Some(days) = app.here.query.older_than {
+        if self.timeline.is_none()
+            && let Some(days) = app.here.query.older_than
+        {
             let mut label = format!("Older than {days}d");
             if width(&label) + 4 > area.w {
                 label = format!(">{days}d");
             }
-            end = c.right(end, y, area.w - 4, &label, MINT) - 2;
+            let at = c.right(end, y, area.w - 4, &label, MINT);
+            zones.key(at, y, end - at, 'f');
+            end = at - 2;
         }
         if self.chart.is_none() && end >= x + 20 {
             let size = bytes(app.chart_bytes());
@@ -614,6 +650,165 @@ impl Layout {
         c.line(x, row + 1, area.w);
     }
 
+    fn timeline_panel(&self, app: &App, c: &mut Canvas, zones: &mut Zones, area: Rect) {
+        let Rect { x, y, w, h } = area;
+        let end = x + w;
+        let q = &app.here.query;
+        let days = q.older_than.unwrap();
+        let unit = if days == 1 { "day" } else { "days" };
+        let mut label = format!(" {days} {unit} ");
+        if label.len() + 11 > w {
+            label = format!(" {days}d ");
+        }
+        let title = if label.len() + 11 <= w {
+            "Older than "
+        } else {
+            "Older "
+        };
+        let field = c.title(x, y, w, title, INK);
+        c.shade(field, y, label.len(), BG.mix(MINT, 0.12));
+        let next = c.title(field, y, label.len(), &label, MINT);
+        if app.timeline.as_ref().unwrap().typing() {
+            c.put(next - 1, y, '▏', MINT);
+        }
+        zones.add(field, y, next - field, Hit::Key(KeyCode::Insert));
+        if end >= next + 12 {
+            let cutoff = match app.view.modified_before.unwrap() {
+                0 => "1970-01-01".to_owned(),
+                seconds => modified(seconds),
+            };
+            let prefix = if end >= next + 18 { "Before " } else { "<" };
+            c.right(end, y, end - next - 1, &format!("{prefix}{cutoff}"), SUB);
+        }
+
+        let axis = y + 2 + usize::from(h == 7);
+        let track = Rect {
+            x,
+            y: y + 1,
+            w,
+            h: axis - y + usize::from(h >= 5),
+        };
+        zones.track = Some(track);
+        self.histogram(app, c, zones, track, axis);
+        let mut row = axis + 1;
+        if h >= 5 {
+            c.text(x, row, 5, "Today", FAINT);
+            zones.add(x, row, 5, Hit::Day(1));
+            for (step, text) in [(1, "90d"), (2, "180d"), (3, "270d")] {
+                if w < 30 && step != 2 {
+                    continue;
+                }
+                let at = x + (w - 1) * step / 4 - 1;
+                let day = step as u32 * 90;
+                let color = if day == days { MINT } else { FAINT };
+                c.text(at, row, text.len(), text, color);
+                zones.add(at, row, text.len(), Hit::Day(day));
+            }
+            c.right(end, row, 4, "1yr+", if days >= 365 { MINT } else { FAINT });
+            zones.add(end - 4, row, 4, Hit::Day(365));
+            row += 1;
+        }
+
+        let count = app.view.total as u64;
+        let unit = if count == 1 { "match" } else { "matches" };
+        let size = bytes(app.chart_bytes());
+        let mut summary = format!("{} {unit} · {size}", number(count));
+        if width(&summary) > w {
+            summary = format!("{} · {size}", number(count));
+        }
+        let next = c.title(x, row, w, &summary, MINT);
+        let (field, arrow) = order(&q.sort);
+        let mut stop = end;
+        if end >= next + field.len() + 4 {
+            stop = c.right(end - 2, row, 8, field, SUB);
+            c.put(end - 1, row, arrow, SUB);
+        }
+        if !q.search.is_empty() && stop > next + 5 {
+            c.text(
+                next + 2,
+                row,
+                stop - next - 3,
+                &format!("/ {}", q.search),
+                SUB,
+            );
+        }
+        if h >= 6 {
+            c.line(x, row + 1, w);
+        }
+    }
+
+    fn histogram(&self, app: &App, c: &mut Canvas, zones: &mut Zones, track: Rect, axis: usize) {
+        let bins = &app.view.timeline;
+        let days = app.here.query.older_than.unwrap();
+        let span = track.w - 2;
+        let groups = span.min(52);
+        let cutoff = days.min(365) as usize;
+        let position = |width: usize| {
+            if cutoff == 365 {
+                width
+            } else {
+                ((cutoff * width + 182) / 365).clamp(1, width - 1)
+            }
+        };
+        let split = position(groups);
+        let marker = position(span);
+        let mut bars = [0u64; 53];
+        let mut start = 0;
+        for (i, bar) in bars[..groups].iter_mut().enumerate() {
+            let end = if i + 1 == split {
+                cutoff
+            } else {
+                (i + 1) * 365 / groups
+            };
+            *bar = bins[start..end].iter().sum();
+            start = end;
+        }
+        bars[groups] = bins[365];
+        let peak = *bars[..=groups].iter().max().unwrap();
+        let tall = axis == track.y + 2;
+        let blocks = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+        let muted = Color(66, 75, 97);
+        for col in 0..track.w {
+            let x = track.x + col;
+            if col == marker {
+                for y in track.y..axis {
+                    c.put(x, y, '┃', INK);
+                }
+                c.put(x, axis, '┻', INK);
+                zones
+                    .regions
+                    .push((Rect { x, w: 1, ..track }, Hit::Day(days)));
+                continue;
+            }
+            let index = if col < marker {
+                col * split / marker
+            } else if col == track.w - 1 {
+                groups
+            } else {
+                split + (col - marker - 1) * (groups - split) / (span - marker)
+            };
+            let value = bars[index];
+            let height = fraction(value, peak).sqrt() * if tall { 15.0 } else { 8.0 };
+            let level = (height.round() as usize).max(usize::from(value > 0));
+            let (mut color, mut line) = if col < marker {
+                (muted, LINE)
+            } else {
+                let t = (col - marker) as f32 / track.w as f32;
+                (MINT.mix(COLORS[1], t), MINT)
+            };
+            if days > 365 && index == groups {
+                let share = fraction(app.chart_bytes(), value) as f32;
+                color = muted.mix(color, share);
+                line = LINE.mix(line, share);
+            }
+            if tall {
+                c.put(x, axis - 2, blocks[level.saturating_sub(8)], color);
+            }
+            c.put(x, axis - 1, blocks[level.min(8)], color);
+            c.put(x, axis, '━', line);
+        }
+    }
+
     fn list_head(&self, app: &App, c: &mut Canvas, zones: &mut Zones, area: Rect) {
         let x = area.x;
         let end = x + area.w;
@@ -679,18 +874,7 @@ impl Layout {
             );
             return;
         }
-        let sort = q.sort.trim_start_matches('-');
-        let field = match sort {
-            "name" => "Name",
-            "modified" => "Modified",
-            "files" => "Files",
-            _ => "Size",
-        };
-        let arrow = if (sort == "name") ^ q.sort.starts_with('-') {
-            '↑'
-        } else {
-            '↓'
-        };
+        let (field, arrow) = order(&q.sort);
         let at = c.right(end - 2, y, 8, field, SUB);
         c.put(end - 1, y, arrow, MINT);
         zones.key(at, y, end - at - 2, 's');
@@ -1131,7 +1315,7 @@ impl Layout {
                 start = end;
             }
         }
-        if !app.marks.is_empty() {
+        if !app.marks.is_empty() && self.timeline.is_none() {
             let at = end - 8;
             c.title(at, y, 8, "D Delete", RED);
             zones.key(at, y, 8, 'D');
@@ -1198,11 +1382,67 @@ impl Layout {
         }
     }
 
+    fn timeline_actions(&self, app: &App, c: &mut Canvas, zones: &mut Zones) {
+        use KeyCode::*;
+        let span = c.w - 2 * self.pad;
+        let titles = match span {
+            62.. => [
+                "Presets",
+                "One day",
+                "Type days",
+                "Apply",
+                "Clear",
+                "Cancel",
+            ],
+            48.. => ["Presets", "Day", "", "Apply", "Clear", "Cancel"],
+            36.. => ["", "", "", "Apply", "Clear", "Cancel"],
+            29.. => ["", "", "", "Apply", "Clear", ""],
+            23.. => ["", "", "", "Apply", "", ""],
+            _ => [""; 6],
+        };
+        let gap = if c.w >= 120 {
+            5
+        } else if span >= 67 {
+            2
+        } else {
+            1
+        };
+        let keys = [
+            ("↑↓", Down),
+            ("←→", Right),
+            ("0–9", Insert),
+            ("↵", Enter),
+            ("x", Char('x')),
+            ("Esc", Esc),
+        ];
+        let mut x = self.pad;
+        let y = self.footer;
+        for ((key, action), title) in keys.into_iter().zip(titles) {
+            let hit = Hit::Key(action);
+            let mut end = c.title(x, y, width(key), key, MINT);
+            if !title.is_empty() {
+                let color = if app.hover == Some(hit) { INK } else { SUB };
+                end = c.text(end + 1, y, width(title), title, color);
+            }
+            zones.add(x, y, end - x, hit);
+            if matches!(action, Down | Right) {
+                let opposite = if action == Down { Up } else { Left };
+                zones.add(x, y, 1, Hit::Key(opposite));
+            }
+            x = end + gap;
+        }
+    }
+
     fn actions(&self, app: &App, c: &mut Canvas, zones: &mut Zones) {
         use KeyCode::*;
         if c.h >= 14 {
             c.line(self.pad, self.footer - 1, c.w - self.pad * 2);
         }
+        if self.timeline.is_some() {
+            self.timeline_actions(app, c, zones);
+            return;
+        }
+        let age = ("f", if c.w >= 80 { "Filter age" } else { "Age" }, Char('f'));
         let select = if c.w >= 72 {
             "Select · Shift+↑↓"
         } else {
@@ -1261,6 +1501,7 @@ impl Layout {
                 ("o", manager, Char('o')),
             ],
             None if c.w < 55 => &[
+                age,
                 ("v", select, Char('v')),
                 (backspace, "Collect", Backspace),
                 ("C", "Review", Char('c')),
@@ -1272,6 +1513,7 @@ impl Layout {
                 ("v", select, Char('v')),
                 ("←", "Inner", Left),
                 ("→", "Outer", Right),
+                age,
                 ("Backspace", "Collect", Backspace),
                 ("C", "Review", Char('c')),
                 ("Tab", "List", Tab),
@@ -1285,6 +1527,7 @@ impl Layout {
                 ("↵", "Open", Enter),
                 ("v", select, Char('v')),
                 ("Backspace", "Collect", Backspace),
+                age,
                 ("V", "View", Char('V')),
                 ("/", "Find", Char('/')),
                 ("C", "Review", Char('c')),
@@ -1485,6 +1728,22 @@ impl Layout {
     }
 }
 
+fn order(sort: &str) -> (&'static str, char) {
+    let name = sort.trim_start_matches('-');
+    let field = match name {
+        "name" => "Name",
+        "modified" => "Modified",
+        "files" => "Files",
+        _ => "Size",
+    };
+    let arrow = if (name == "name") ^ sort.starts_with('-') {
+        '↑'
+    } else {
+        '↓'
+    };
+    (field, arrow)
+}
+
 fn trail(base: &Entry, entry: &Entry) -> String {
     if entry.id == base.id {
         return base.name.clone();
@@ -1623,6 +1882,20 @@ const HELP: &[(&str, &str)] = &[
     ("+  −", "Show more / fewer rings (1–6)"),
     ("V", "Split · list · chart"),
     ("/", "Find names in this subtree · Enter keeps the results"),
+    ("f", "Age timeline · filter by last modification"),
+    (
+        "↑ ↓  or  k j",
+        "Age presets: 7, 30, 90, 180, 365 or 730 days",
+    ),
+    (
+        "← →  or  h l",
+        "Adjust by one day · drag the marker or click the timeline",
+    ),
+    ("0–9", "Type or paste days · Backspace edits the number"),
+    (
+        "↵  or  f",
+        "Apply age · x clears age only · Esc cancels the preview",
+    ),
     (
         "Esc",
         "Close panels · clear search, then age filter · go up",

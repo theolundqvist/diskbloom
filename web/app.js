@@ -6,13 +6,15 @@ const narrow = matchMedia('(max-width: 560px)');
 function arrange() {
   const top = document.querySelector('.topbar');
   const foot = document.querySelector('footer');
-  const search = document.querySelector('.search-box');
   if (compact.matches) {
-    top.insertBefore(search, $('help'));
+    top.insertBefore($('filters'), $('help'));
     foot.prepend($('status'));
+    document.querySelector('main').prepend($('timeline'));
+    $('shelf').append($('age-commands'));
   } else {
     top.insertBefore($('status'), $('help'));
-    foot.append(search);
+    foot.append($('age-commands'), $('filters'));
+    document.querySelector('.panel').prepend($('timeline'));
   }
 }
 arrange();
@@ -38,9 +40,10 @@ const longDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeS
 const limit = 150;
 const maxSelection = 500;
 let query = { id: 0, depth: 4, sort: 'size', offset: 0, search: '', limit };
-const initialDays = new URLSearchParams(location.search).get('older_than');
-if (/^\d+$/.test(initialDays) && Number(initialDays) > 0 && Number(initialDays) <= 0xffffffff) query.older_than = Number(initialDays);
-let view, renderedQuery, selected, activeRow, range, pendingView, pollTimer, searchTimer, toastTimer;
+const initialDays = new URLSearchParams(location.search).get('older_than') ?? history.state?.older_than;
+const validDays = value => /^\d+$/.test(value) && Number(value) > 0 && Number(value) <= 0xffffffff;
+if (validDays(initialDays)) query.older_than = Number(initialDays);
+let view, renderedQuery, selected, activeRow, range, editor, pendingView, pollTimer, searchTimer, toastTimer;
 let rows = new Map();
 
 function el(tag, className, text) {
@@ -639,8 +642,6 @@ function renderFolder() {
   $('loading').hidden = true;
   $('plot').classList.add('ready');
   $('hub').hidden = false;
-  $('hub-name').textContent = filtered() ? 'Matches' : current.name;
-  $('hub-size').textContent = size(mapBytes());
   $('hub').title = ancestors.length ? `Up to ${ancestors.at(-1).name}` : `Scan details for ${current.path}`;
   $('hub-up').querySelector('span').textContent = ancestors.length ? '↑ Up' : 'Home';
   $('up').disabled = !ancestors.length;
@@ -757,7 +758,7 @@ function select(entry, emphasize = true) {
   }
   activeRow?.classList.toggle('active', !!nextRow);
   if (range && !range.review && activeRow) paintRange(renderedQuery.offset + Number(activeRow.dataset.index));
-  renderInspector(entry, arc);
+  if (!editor) renderInspector(entry, arc);
 }
 
 function renderList() {
@@ -767,7 +768,8 @@ function renderList() {
   const searching = search || filtered();
   const matches = `${number.format(total)} ${total === 1 ? 'match' : 'matches'}`;
   const prefix = filtered() ? `${ageLabel()} · ` : '';
-  if (searching) $('heading').replaceChildren(prefix + matches, el('span', 'current-folder', ` in ${current.name}`));
+  if (editor) $('heading').textContent = `${matches} · ${size(mapBytes())}`;
+  else if (searching) $('heading').replaceChildren(prefix + matches, el('span', 'current-folder', ` in ${current.name}`));
   else $('heading').textContent = `Contents of ${current.name}`;
   $('heading').title = searching ? `${prefix}${matches}${search ? ` for “${search}”` : ''} in ${current.path}` : current.path;
   const list = $('items');
@@ -786,8 +788,9 @@ function renderList() {
     const share = percent(item.bytes, mapBytes());
     button.setAttribute('aria-label', `${item.dir ? 'Open folder' : 'Inspect file'} ${searching ? relative(item) : item.name}, ${size(item.bytes)}, ${share} of ${mapName()}`);
     if (!item.dir) setIcon(button, 'file');
-    button.querySelector('.name').textContent = item.name + (item.dir ? '/' : '');
-    if (searching) {
+    button.querySelector('.name').textContent = (editor ? relative(item) : item.name) + (item.dir ? '/' : '');
+    if (editor) button.disabled = true;
+    else if (searching) {
       const parent = relative(item).split('/').slice(0, -1);
       button.querySelector('.label').append(el('small', 'truncate', [current.name, ...parent].join(' / ')));
     }
@@ -795,7 +798,7 @@ function renderList() {
     button.querySelector('.bytes').textContent = size(item.bytes);
     button.querySelector('.stat').textContent = sort === 'files' ? (item.dir ? number.format(item.files) : '—') :
       sort === 'modified' ? date(item) : share;
-    updateCollectButton(row.querySelector('.collect'), item);
+    if (!editor) updateCollectButton(row.querySelector('.collect'), item);
     fragment.append(row);
   }
   list.replaceChildren(fragment);
@@ -805,7 +808,7 @@ function renderList() {
     const message = searching ? 'No matching files or folders' : view.scanning ? 'Scanning…' :
       current.errors ? 'Could not read all contents' : 'This folder is empty';
     $('empty').replaceChildren(icon(searching ? 'find' : 'folder'), el('span', '', message));
-    if (searching) {
+    if (searching && !editor) {
       const clear = el('button', '', search ? 'Clear search' : 'Clear filter');
       clear.onclick = clearSearch;
       $('empty').append(clear);
@@ -861,7 +864,12 @@ function renderDisk() {
 function syncControls() {
   $('search').value = query.search;
   const hasAge = query.older_than != null;
-  if (!renderedQuery || query.older_than !== renderedQuery.older_than) {
+  $('filter').classList.toggle('applied', hasAge);
+  $('filter').title = hasAge ? `${ageLabel()} · Edit filter (f)` : 'Filter by age (f)';
+  if (!editor && history.state?.older_than !== query.older_than) {
+    history.replaceState({ session, position, older_than: query.older_than }, '');
+  }
+  if (!editor && (!renderedQuery || query.older_than !== renderedQuery.older_than)) {
     $('heading').textContent = hasAge ? ageLabel() : 'Contents';
     $('heading').title = $('heading').textContent;
   }
@@ -885,7 +893,7 @@ let position = 0;
 const session = Date.now();
 function readKey() {
   const key = new URLSearchParams(location.hash.slice(1)).get('key');
-  history.replaceState({ session, position }, '', location.pathname);
+  history.replaceState({ session, position, older_than: (editor?.query ?? query).older_than }, '', location.pathname);
   if (key) sessionStorage.setItem('diskbloom-key', key);
   return sessionStorage.getItem('diskbloom-key');
 }
@@ -898,11 +906,11 @@ function remember() {
 }
 
 function go(folder, selection, reveal) {
-  if (folder.id === query.id && !query.search && !reveal) return;
+  if (editor || (folder.id === query.id && !query.search && !reveal)) return;
   remember();
   query = { ...query, id: folder.id, offset: 0, search: '' };
   historyEntries.splice(++position, Infinity, { query, path: folder.path, epoch: view.epoch });
-  history.pushState({ session, position }, '');
+  history.pushState({ session, position, older_than: query.older_than }, '');
   load({ selection, navigate: true, reveal });
 }
 
@@ -914,7 +922,8 @@ function goUp() {
 window.addEventListener('popstate', event => {
   cancelDelete();
   if (event.state?.session !== session) return;
-  remember();
+  if (editor) closeTimeline();
+  else remember();
   position = event.state.position;
   const saved = historyEntries[position];
   query = { ...saved.query, depth: query.depth };
@@ -969,7 +978,8 @@ async function load(options = {}) {
       epoch = current.epoch;
     }
     if (!view) cleanup = await api('cleanup', {}, { signal });
-    data = await api('view', options.reveal ? { ...request, focus: options.reveal } : request, { signal, epoch });
+    const params = editor ? { ...request, timeline: true } : options.reveal ? { ...request, focus: options.reveal } : request;
+    data = await api('view', params, { signal, epoch });
     if (options.reveal) request = { ...request, offset: data.offset };
     if (signal.aborted || restarting) return;
     if (options.rangePage && range && !range.review && view.epoch === data.epoch) {
@@ -1003,6 +1013,10 @@ async function load(options = {}) {
     query = { ...query, offset: redirected ? 0 : Math.max(0, Math.ceil(data.total / limit) - 1) * limit };
     return load({ ...options, keep: false, last: !redirected && (!compact.matches || options.keyboard), top: 0 });
   }
+  present(request, data, options, saved, cleanup);
+}
+
+function present(request, data, options, saved, cleanup) {
   const previous = view;
   const sameEpoch = previous?.epoch === data.epoch;
   const sameFolder = previous?.current.path === data.current.path;
@@ -1031,8 +1045,15 @@ async function load(options = {}) {
   }
   if (!sameEpoch || projected) rootBreakdown = [];
   renderedQuery = query = request;
-  Object.assign(destination, { query, path: data.current.path, epoch: data.epoch });
+  if (editor && editor.query.id !== query.id) editor.query = { ...editor.query, id: query.id };
+  Object.assign(historyEntries[position], { query: editor?.query ?? query, path: data.current.path, epoch: data.epoch });
   view = data;
+  $('filter').disabled = false;
+  if (editor) {
+    if (data.modified_before) editor.asOf = data.modified_before + query.older_than * 86400;
+    drawTimeline();
+    previewDays();
+  } else delete data.timeline;
   if (cleanup?.state === 'running') {
     const task = deletion = { executing: true };
     showCleanup('Cleanup in background');
@@ -1041,12 +1062,13 @@ async function load(options = {}) {
   if (!sameEpoch || !sameFolder || projected || filterChanged || previous.matched_bytes !== data.matched_bytes ||
       (previous.scanning && !previous.refreshing) || (previous.refreshing && !data.refreshing) || renderedDepth !== query.depth) {
     const navigate = options.navigate || filterChanged || renderedDepth !== query.depth;
-    map.update(sameEpoch && !options.poll && (!projected || navigate), { newEpoch: !sameEpoch, navigate });
+    map.update(sameEpoch && !editor && !options.poll && (!projected || navigate), { newEpoch: !sameEpoch, navigate });
     renderedDepth = query.depth;
     projectionChanged = false;
   }
   if (!sameEpoch || !sameFolder || filterChanged) renderFolder();
-  else $('hub-size').textContent = size(mapBytes());
+  $('hub-name').textContent = editor ? 'Found' : filtered() ? 'Matches' : data.current.name;
+  $('hub-size').textContent = size(mapBytes());
   $('manager-key').textContent = data.manager ? `Reveal in ${data.manager}` : '';
   renderList();
   renderDisk();
@@ -1062,19 +1084,210 @@ async function load(options = {}) {
   const choice = (path && (!searching || path !== data.current.path) && findEntry(path)) ||
     (options.last ? data.items.at(-1) : data.items[Math.min(index, data.items.length - 1)]) || (searching ? null : data.current);
   selected = null;
-  select(choice);
+  select(choice, !editor);
+  $('items').inert = false;
+  document.querySelector('.map').inert = $('inspector').inert = !!editor;
   $('items').scrollTop = options.last && !compact.matches ? $('items').scrollHeight : top;
   $('items').removeAttribute('aria-busy');
   if (options.navigate && compact.matches) window.scrollTo({ top: 0, behavior: 'instant' });
   if (options.keyboard || options.reveal || (oldFocus && !compact.matches)) focusRow();
   if (compact.matches && (options.page || (options.keyboard && !activeRow))) $('heading').scrollIntoView();
+  if (compact.matches && options.scroll != null) window.scrollTo({ top: options.scroll, behavior: 'instant' });
   if (saved) {
     restoreNeeded = false;
     applyCollection(saved);
-  } else if (previous?.scanning && !previous.refreshing) refreshCollection(!data.scanning);
+  } else if (previous !== data && previous?.scanning && !previous.refreshing) refreshCollection(!data.scanning);
   if (cleanup?.state === 'finished') showReceipt(cleanup);
   if (data.scanning || data.refreshing) pollTimer = setTimeout(() => load({ keep: true, poll: true }), 850);
 }
+
+const presets = [7, 30, 90, 180, 365, 730];
+const daysInput = $('days');
+const scrub = $('scrub');
+
+function drawTimeline() {
+  if (!editor || !view.timeline?.length) return;
+  const bars = $('age-bars');
+  const columns = Math.max(2, Math.round(bars.clientWidth / 9));
+  const bins = view.timeline;
+  if (editor.columns === columns && editor.bins.every((bytes, i) => bytes === bins[i])) return;
+  editor.columns = columns;
+  editor.bins = bins;
+  const sizes = new Array(columns).fill(0);
+  for (let i = 0; i < 365; i++) sizes[Math.floor(i * (columns - 1) / 365)] += bins[i];
+  sizes[columns - 1] = bins[365];
+  const peak = Math.max(...sizes);
+  let profile = 'polygon(0 100%';
+  for (let i = 0; i < columns; i++) {
+    const y = sizes[i] ? (100 - Math.max(6, 100 * Math.sqrt(sizes[i] / peak))).toFixed(2) : 100;
+    profile += `,${i * 100 / columns}% ${y}%,${(i + 1) * 100 / columns}% ${y}%`;
+  }
+  bars.style.clipPath = `${profile},100% 100%)`;
+  $('age-track').style.setProperty('--tail', `${100 / columns}%`);
+}
+new ResizeObserver(drawTimeline).observe($('age-track'));
+
+function showCutoff() {
+  const valid = validDays(daysInput.value);
+  const days = Number(daysInput.value);
+  daysInput.style.width = `${Math.max(1, Math.min(10, daysInput.value.length))}ch`;
+  daysInput.setAttribute('aria-invalid', !valid);
+  $('day-unit').textContent = days === 1 ? 'day' : 'days';
+  $('apply-age').disabled = !valid;
+  if (!valid) {
+    $('before').textContent = days > 0xffffffff ? 'Too many days' : 'Enter whole days above zero';
+    $('before').title = 'Enter a positive whole number of days';
+    return;
+  }
+  const cutoff = Math.max(0, editor.asOf - days * 86400);
+  const date = `Before ${timestamp(cutoff).slice(0, 10)}`;
+  $('before').textContent = date;
+  $('before').title = longDate.format(cutoff * 1000);
+  scrub.value = Math.min(days, 365);
+  scrub.setAttribute('aria-valuetext', `${count(days, 'day')} · ${date}`);
+  const tail = view.timeline?.[365];
+  const matched = tail && query === renderedQuery && days === query.older_than ? view.matched_bytes / tail : 0;
+  $('age-track').style.setProperty('--fraction', scrub.value / 365);
+  $('age-track').style.setProperty('--beyond', days > 365 ? Math.max(0, 1 - matched) : 0);
+  $('age-preset').value = days;
+  for (const button of $('age-presets').children) button.setAttribute('aria-pressed', Number(button.value) === days);
+  for (const tick of $('age-scale').children) {
+    tick.classList.toggle('at', tick === $('age-scale').lastElementChild ? days >= 365 : parseInt(tick.textContent, 10) === days);
+  }
+}
+
+function previewDays(value, initial = false) {
+  if (value !== undefined) {
+    daysInput.value = value;
+    if (document.activeElement === daysInput) daysInput.select();
+  }
+  showCutoff();
+  if (initial) {
+    query = { ...query, older_than: Number(daysInput.value), offset: 0 };
+    $('heading').textContent = 'Updating…';
+    return load();
+  }
+  const changed = !$('apply-age').disabled && query.older_than !== Number(daysInput.value);
+  $('heading').setAttribute('aria-busy', Boolean(changed || pendingView));
+  if (editor.timer || pendingView || !changed) return;
+  editor.timer = setTimeout(() => {
+    editor.timer = null;
+    const days = Number(daysInput.value);
+    if ($('apply-age').disabled || query.older_than === days) return;
+    query = { ...query, older_than: days, offset: 0 };
+    load();
+  }, 40);
+}
+
+function showTimeline(open) {
+  document.body.classList.toggle('editing', open);
+  $('timeline').hidden = $('age-commands').hidden = !open;
+  $('filter').setAttribute('aria-expanded', open);
+  $('heading').setAttribute('aria-live', open ? 'polite' : 'off');
+  $('heading').setAttribute('aria-busy', open);
+  for (const control of document.querySelectorAll('.sorting, .search-box, #pages, #empty, #help, #status, #disk, #review, #delete, #cleanup')) {
+    control.inert = open;
+  }
+  document.querySelector('.map').inert = $('inspector').inert = $('items').inert = true;
+}
+
+function openTimeline(keyboard = false) {
+  if (!view || editor || deletion || range || !$('cleanup-info').hidden || document.querySelector('dialog[open]')) return;
+  remember();
+  const current = query === renderedQuery;
+  editor = {
+    query, asOf: Math.floor(Date.now() / 1000),
+    snapshot: current && !view.scanning && !view.refreshing ? view : null,
+    restore: current ? {
+      selection: selected?.path, top: $('items').scrollTop, scroll: window.scrollY,
+      keyboard: $('items').contains(document.activeElement),
+    } : pendingView?.options ?? {},
+  };
+  if (pulseTimer) {
+    clearPulse();
+    map.clearPick();
+  }
+  showTimeline(true);
+  $('age-bars').style.removeProperty('clip-path');
+  previewDays(query.older_than ?? 90, true);
+  if (compact.matches) window.scrollTo({ top: 0, behavior: 'instant' });
+  (keyboard ? daysInput : scrub).focus({ preventScroll: true });
+}
+
+function closeTimeline() {
+  clearTimeout(editor.timer);
+  editor = null;
+  showTimeline(false);
+}
+
+function finishTimeline(action) {
+  if (!editor || (action === 'apply' && $('apply-age').disabled)) return;
+  const { query: original, snapshot, restore } = editor;
+  closeTimeline();
+  let options = {}, cached;
+  if (action === 'cancel') {
+    query = original;
+    options = restore;
+    if (snapshot?.epoch === view.epoch && !view.scanning && !view.refreshing && !pendingView?.options.resolve) cached = snapshot;
+  } else if (action === 'clear') {
+    query = { ...query, offset: 0 };
+    delete query.older_than;
+  } else if (query.older_than !== Number(daysInput.value)) {
+    query = { ...query, older_than: Number(daysInput.value), offset: 0 };
+  } else if (pendingView) {
+    syncControls();
+    return;
+  } else if (query === renderedQuery) cached = view;
+  if (!cached) return load(options);
+  stopLoading();
+  syncControls();
+  $('connection').hidden = true;
+  present(query, cached, options);
+}
+
+function timelineKey(event) {
+  const { key, target } = event;
+  if (event.ctrlKey) return;
+  const current = validDays(daysInput.value) ? Number(daysInput.value) : query.older_than;
+  if (key === 'Enter' && target.matches('button')) {
+    if (event.repeat) event.preventDefault();
+    return;
+  }
+  if (key === 'Enter' || key === 'f' || key === 'Escape' || key === 'x') {
+    if (!event.repeat) finishTimeline(key === 'Escape' ? 'cancel' : key === 'x' ? 'clear' : 'apply');
+  } else if (key === 'ArrowUp' || key === 'k') previewDays(presets.findLast(n => n < current) ?? current);
+  else if (key === 'ArrowDown' || key === 'j') previewDays(presets.find(n => n > current) ?? current);
+  else if (key === 'ArrowLeft' || key === 'h') previewDays(Math.max(1, current - 1));
+  else if (key === 'ArrowRight' || key === 'l') previewDays(Math.min(0xffffffff, current + 1));
+  else if (key === 'Backspace' || /^\d$/.test(key)) {
+    if (target === daysInput) return;
+    daysInput.focus({ preventScroll: true });
+    daysInput.value = key === 'Backspace' ? daysInput.value.slice(0, -1) : key;
+    daysInput.selectionStart = daysInput.selectionEnd = daysInput.value.length;
+    previewDays();
+  } else if (target !== daysInput || key.length !== 1) return;
+  event.preventDefault();
+}
+
+for (const days of presets) {
+  const button = el('button', '', days >= 365 ? `${days / 365}yr` : `${days}d`);
+  button.value = days;
+  button.setAttribute('aria-label', `${days} days`);
+  button.onclick = () => {
+    previewDays(days);
+    scrub.focus({ preventScroll: true });
+  };
+  $('age-presets').append(button);
+  $('age-preset').append(new Option(`${days} days`, days));
+}
+$('age-preset').onchange = event => previewDays(event.target.value);
+daysInput.onfocus = () => daysInput.select();
+daysInput.oninput = () => previewDays();
+scrub.oninput = () => previewDays(scrub.value);
+$('filter').onclick = () => openTimeline();
+$('apply-age').onclick = () => finishTimeline('apply');
+$('clear-age').onclick = () => finishTimeline('clear');
+$('cancel-age').onclick = () => finishTimeline('cancel');
 
 function search(text, clearFilter = false) {
   cancelRange();
@@ -1181,7 +1394,7 @@ function rangeKey(event, row, review = false) {
 $('range-status').onclick = applyRange;
 
 function activate(entry, shift) {
-  if (!entry) return;
+  if (editor || query !== renderedQuery || !entry) return;
   cancelRange();
   select(entry);
   if (shift) toggle(entry);
@@ -1295,6 +1508,7 @@ function properties(list, pairs) {
 
 let inspected;
 function details(entry) {
+  if (editor) return;
   cancelRange();
   inspected = entry;
   const dialog = $('details');
@@ -1328,7 +1542,7 @@ async function showParent(entry) {
   } catch {
     return announce('Could not locate this item.');
   }
-  if (document.activeElement !== origin || epoch !== view.epoch) return;
+  if (editor || document.activeElement !== origin || epoch !== view.epoch) return;
   if (!folder) return announce('Already at the scan root');
   $('details').close();
   $('collection').close();
@@ -1418,7 +1632,7 @@ function updateCollectButton(button, entry) {
 }
 
 function toggle(entry) {
-  if (deletion || !entry || hiddenParent(entry)) return;
+  if (editor || deletion || !entry || hiddenParent(entry)) return;
   cancelRange();
   if (collectedIds.has(entry.id)) saveCollection(collected.filter(item => item.id !== entry.id));
   else collect([entry]);
@@ -1471,7 +1685,7 @@ function ids() {
 }
 
 function saveCollection(next, clear = false) {
-  if (restarting || deletion) return;
+  if (editor || restarting || deletion) return;
   if (!deleteKey) return report($('delete-hint').textContent);
   collectionRead?.abort();
   retrySave = null;
@@ -1622,6 +1836,7 @@ $('collection').onclose = () => {
   if (range?.review) cancelRange();
 };
 $('review').onclick = () => {
+  if (editor) return;
   cancelRange();
   renderCollection();
   $('collection').showModal();
@@ -1682,7 +1897,7 @@ function cancelDelete() {
 }
 
 async function beginDelete() {
-  if (range || deletion || restarting || !collected.length) return;
+  if (editor || range || deletion || restarting || !collected.length) return;
   if (!deleteKey) return report($('delete-hint').textContent);
   if (retrySave) return report('Save the collector before deleting.', retrySave);
   if (pulseTimer) clearPulse();
@@ -1915,6 +2130,7 @@ window.addEventListener('keydown', event => {
       target.closest('#delete-dialog, #delete, #delete-list, #clear')) return event.preventDefault();
   if (event.isComposing || event.metaKey || event.altKey) return;
   const dialog = document.querySelector('dialog[open]');
+  if (editor && !dialog) return timelineKey(event);
   const review = target.closest('#collection');
   if (event.ctrlKey) {
     if (target === $('search') && key === 'u' && !event.shiftKey) {
@@ -1975,6 +2191,8 @@ window.addEventListener('keydown', event => {
   if (key === '/') {
     $('search').focus();
     $('search').select();
+  } else if (key === 'f') {
+    if (!event.repeat) openTimeline(true);
   } else if (key === '?') $('guide').showModal();
   else if (key === 'Escape' && (query.search || query.older_than != null)) clearSearch();
   else if (!view) return;

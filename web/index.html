@@ -76,6 +76,21 @@
     </section>
 
     <section class="panel" aria-label="Folder explorer">
+      <section id="timeline" aria-label="Filter by last edit" hidden>
+        <div class="age-heading">
+          <label for="days">Older than</label>
+          <label class="age-value"><input id="days" type="text" inputmode="numeric" enterkeyhint="done" autocomplete="off" spellcheck="false" aria-label="Older than, in days" aria-describedby="before"><span id="day-unit">days</span></label>
+          <span id="before"></span>
+        </div>
+        <div id="age-track">
+          <div id="age-bars"></div>
+          <input id="scrub" type="range" min="1" max="365" aria-label="Scrub age in days">
+        </div>
+        <div id="age-scale" aria-hidden="true">
+          <span>Today</span><span>90d</span><span>180d</span><span>270d</span><span>1yr+</span>
+        </div>
+        <div id="age-presets" role="group" aria-label="Age presets"></div>
+      </section>
       <div class="inspector" id="inspector" hidden>
         <div class="detail-heading">
           <button id="inspect" title="View details (I)"><span id="detail-name" class="truncate"></span><svg class="icon info"><use href="#i-info"/></svg></button>
@@ -125,10 +140,20 @@
       <span><kbd>↑↓</kbd> Move</span><span><kbd>↵</kbd> Open</span><span><kbd>Esc</kbd> Up</span>
       <span><kbd>v</kbd> Select</span><span><kbd>Backspace</kbd> Collect</span><span><kbd>C</kbd> Review</span><span><kbd>?</kbd> Help</span>
     </button>
-    <div class="search-box" role="search">
-      <kbd>/</kbd>
-      <input id="search" type="search" placeholder="Find in folder" aria-label="Search files and folders in this folder" aria-keyshortcuts="/" maxlength="512" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search">
-      <button id="clear-search" class="icon-button" aria-label="Clear search" title="Clear search (Esc)"><svg class="icon"><use href="#i-close"/></svg></button>
+    <div id="age-commands" hidden>
+      <label class="picker"><kbd>↑↓</kbd> Presets<select id="age-preset" aria-label="Age preset"></select></label>
+      <span><kbd>←→</kbd> One day</span><span><kbd>0–9</kbd> Type days</span>
+      <button id="apply-age" aria-keyshortcuts="Enter F"><kbd>↵</kbd> Apply</button>
+      <button id="clear-age" aria-keyshortcuts="X"><kbd>x</kbd> Clear</button>
+      <button id="cancel-age" aria-keyshortcuts="Escape"><kbd>Esc</kbd> Cancel</button>
+    </div>
+    <div id="filters">
+      <div class="search-box" role="search">
+        <kbd>/</kbd>
+        <input id="search" type="search" placeholder="Find in folder" aria-label="Search files and folders in this folder" aria-keyshortcuts="/" maxlength="512" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search">
+        <button id="clear-search" class="icon-button" aria-label="Clear search" title="Clear search (Esc)"><svg class="icon"><use href="#i-close"/></svg></button>
+      </div>
+      <button id="filter" title="Filter by age (f)" aria-label="Filter by age" aria-controls="timeline" aria-expanded="false" aria-keyshortcuts="F" disabled><kbd>f</kbd> Filter</button>
     </div>
   </footer>
 
@@ -197,7 +222,8 @@
     <div class="dialog-body">
       <p>The inner ring shows this folder’s contents by size. Each outer ring goes one level deeper. Gaps can be files ending a branch, small entries or space allocated to the folder itself.</p>
       <p>Hover to inspect. Click a folder to zoom in, or the center to go up. Right-click a segment or row for details. Shift-click to collect it for review.</p>
-      <p>An age filter maps only matches, grouping whole folders when all their contents are old enough. Search to narrow by name. <kbd>Esc</kbd> clears the name first, then the age filter.</p>
+      <p>Press <kbd>f</kbd> or choose Filter to preview items last edited more than a number of days ago. Drag across the timeline, type days or choose a preset. The brighter bars show older space; the last bar includes everything over a year old.</p>
+      <p>The map counts only matches, grouping whole folders when all their contents are old enough. Search to narrow by name. After applying, <kbd>Esc</kbd> clears the name first, then the age filter.</p>
       <dl class="keys">
         <dt>Move</dt><dd><kbd>↑</kbd> <kbd>↓</kbd> or <kbd>k</kbd> <kbd>j</kbd></dd>
         <dt>First / last result</dt><dd><kbd>gg</kbd> <kbd>G</kbd></dd>
@@ -210,6 +236,10 @@
         <dt>First / last on page</dt><dd><kbd>Home</kbd> <kbd>End</kbd></dd>
         <dt>Fewer / more rings</dt><dd><kbd>−</kbd> <kbd>+</kbd></dd>
         <dt>Search this folder</dt><dd><kbd>/</kbd></dd>
+        <dt>Filter by age</dt><dd><kbd>f</kbd></dd>
+        <dt>Preset / one day</dt><dd><kbd>↑↓</kbd> or <kbd>kj</kbd> / <kbd>←→</kbd> or <kbd>hl</kbd></dd>
+        <dt>Type / edit days</dt><dd><kbd>0–9</kbd> / <kbd>Backspace</kbd></dd>
+        <dt>Apply / clear / cancel filter</dt><dd><kbd>Enter</kbd> or <kbd>f</kbd> / <kbd>x</kbd> / <kbd>Esc</kbd></dd>
         <dt>Item details</dt><dd><kbd>I</kbd></dd>
         <dt>Show parent in Diskbloom</dt><dd><kbd>p</kbd></dd>
         <dt id="manager-key"></dt><dd><kbd>o</kbd></dd>

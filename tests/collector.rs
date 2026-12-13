@@ -336,6 +336,16 @@ fn cleanup_outlives_the_server_and_browsing_stays_available_until_the_receipt() 
     let id = browser.save("archive");
     let before = browser.completed_view();
     let old = browser.request("GET", "saved", 200)[0].clone();
+    let timeline = "view?timeline=true&older_than=30&search=old";
+    browser.request("GET", "view?timeline=true", 400);
+    let preview = browser.request("GET", timeline, 200);
+    assert_eq!(
+        preview["timeline"][0],
+        fs::metadata(root.join("archive/nested/old"))
+            .unwrap()
+            .blocks()
+            * 512
+    );
     let nested = browser.request("GET", &format!("view?id={id}"), 200)["items"][0]["id"].clone();
     let delete = browser.confirm_path(&browser.prepare(id));
     thread::sleep(Duration::from_secs(3));
@@ -355,6 +365,9 @@ fn cleanup_outlives_the_server_and_browsing_stays_available_until_the_receipt() 
         before["current"]["bytes"].as_u64().unwrap() - old["bytes"].as_u64().unwrap()
     );
     assert_eq!(browser.request("GET", "view?search=old", 200)["total"], 0);
+    let during_preview = browser.request("GET", timeline, 200);
+    assert_eq!(during_preview["timeline"][0], 0);
+    assert_eq!(during_preview["matched_bytes"], 0);
     assert_eq!(
         browser.request("GET", &format!("view?id={nested}"), 200)["current"]["id"],
         0

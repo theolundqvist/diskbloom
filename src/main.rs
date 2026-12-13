@@ -43,6 +43,8 @@ Usage: diskbloom [--older-than DAYS] [--fresh] [DIRECTORY]
   -h, --help      Show this help
   -V, --version   Show the version
 
+f previews a modification-age filter. Type days or use the arrow keys.
+Enter applies it, Esc cancels the preview, and x clears the filter.
 Esc goes up, even above the terminal launch folder. Web and JSON stay scoped.
 gg / G go to the first / last item. Ctrl-U / Ctrl-D move half a page.
 y copies the path. o reveals the item in Finder or a local file manager.

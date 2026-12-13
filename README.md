@@ -50,6 +50,8 @@ Each command prints one JSON object. Inspect and search wait for a finished pass
 
 Use the mouse or press `Tab` to move from the list onto the rings. Up and down travel around a ring; left and right move between levels. `Enter` opens the highlighted folder or shows a file’s details.
 
+Press **`f`** in the terminal or browser to preview older files. The timeline runs from today on the left to a year or more on the right. Drag the cutoff, type a day count, use `↑` `↓` for presets or `←` `→` for one day at a time. The map, matching space and results change together. `Enter` applies the filter, `Esc` cancels the preview and `x` clears the age. You can combine it with `/` to narrow by name.
+
 `Esc` goes up, even past the folder you launched from. Opening a parent for the first time may start a scan. Each scan folder keeps its own collector. The web server and JSON commands stay inside the folder you chose.
 
 | Action | Terminal | Browser |
@@ -67,6 +69,7 @@ Use the mouse or press `Tab` to move from the list onto the rings. Up and down t
 | Back / forward | `[` `]` | Browser history |
 | Show more / fewer rings | `+` `-` | `+` `-` |
 | Search below this folder | `/` | `/` |
+| Filter by last modification | `f` | `f` |
 | Sort / reverse | `s` `r` | Sort menu and arrow |
 | Inspect selection | `i` | `i` |
 | Collect / remove in review | `Backspace` | `Backspace` |
