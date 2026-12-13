@@ -157,13 +157,11 @@ impl Canvas {
         }
     }
 
-    pub fn halves(&mut self, x: usize, y: usize, top: Color, bottom: Color) {
+    pub fn block(&mut self, x: usize, y: usize, ch: char, fg: Color, bg: Color) {
         let cell = &mut self.cells[y * self.w + x];
-        if top != bottom {
-            cell.ch = '▀';
-            cell.fg = top;
-        }
-        cell.bg = bottom;
+        cell.ch = ch;
+        cell.fg = fg;
+        cell.bg = bg;
     }
 
     pub fn text(&mut self, x: usize, y: usize, len: usize, s: &str, color: Color) -> usize {

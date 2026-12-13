@@ -665,10 +665,11 @@ fn supports_graphics() -> bool {
     !term.starts_with("screen")
         && !term.starts_with("tmux")
         && term != "dumb"
-        && std::env::var_os("TMUX").is_none()
         && (matches!(term.as_str(), "xterm-kitty" | "xterm-ghostty")
-            || std::env::var_os("KITTY_WINDOW_ID").is_some()
-            || std::env::var("TERM_PROGRAM").is_ok_and(|s| s.eq_ignore_ascii_case("ghostty")))
+            || (std::env::var_os("TMUX").is_none()
+                && (std::env::var_os("KITTY_WINDOW_ID").is_some()
+                    || std::env::var("TERM_PROGRAM")
+                        .is_ok_and(|s| s.eq_ignore_ascii_case("ghostty")))))
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);

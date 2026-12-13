@@ -18,7 +18,7 @@ pub(super) struct Cache {
 #[derive(Default)]
 struct Listing {
     term: String,
-    examined: usize,
+    examined: u32,
     ids: Vec<u32>,
     order: Order,
     revision: u32,
@@ -61,18 +61,17 @@ impl Cache {
 impl Listing {
     fn fill(&mut self, index: &Index, dir: &Folder, q: &Query, view: &mut View) {
         let term = q.search.to_uppercase();
-        let range = if term.is_empty() {
-            dir.children()
-        } else {
-            dir.descendants()
-        };
         let mut matcher = Matcher {
             needle: &term,
             ..Matcher::default()
         };
-        // A concurrent request can hand us a cache from a newer snapshot.
-        if self.examined > range.len() || term != self.term {
-            if self.examined <= range.len() && !self.term.is_empty() && term.contains(&self.term) {
+        let end = if term.is_empty() {
+            dir.children
+        } else {
+            dir.end
+        };
+        if self.examined > end || term != self.term {
+            if self.examined <= end && !self.term.is_empty() && term.contains(&self.term) {
                 self.ids.retain(|&id| matcher.matches(index.name(id)));
             } else {
                 self.ids.clear();
@@ -80,15 +79,30 @@ impl Listing {
             }
             self.sorted = 0..0;
         }
-        let remaining = range.start + self.examined as u32..range.end;
-        if !remaining.is_empty() {
+        if self.examined < end {
             if term.is_empty() {
-                self.ids.extend(remaining);
+                self.ids.extend(dir.children().skip(self.examined as usize));
+            } else if q.id == 0 {
+                self.ids.extend(
+                    (self.examined.max(1)..end).filter(|&id| matcher.matches(index.name(id))),
+                );
             } else {
-                self.ids
-                    .extend(remaining.filter(|&id| matcher.matches(index.name(id))));
+                // Concurrent branches interleave. Only revisit folders with new descendants.
+                let mut pending = vec![dir];
+                while let Some(parent) = pending.pop() {
+                    for id in parent.children() {
+                        if id >= self.examined && matcher.matches(index.name(id)) {
+                            self.ids.push(id);
+                        }
+                        if let Some(child) = index.folder(id)
+                            && child.end > self.examined
+                        {
+                            pending.push(child);
+                        }
+                    }
+                }
             }
-            self.examined = range.len();
+            self.examined = end;
             self.sorted = 0..0;
         }
         self.term = term;

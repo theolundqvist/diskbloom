@@ -261,33 +261,76 @@ impl Drawing<'_> {
         BG.mix(color, alpha * strength)
     }
 
-    fn half(&self, x: f32, y: f32) -> Color {
-        let mut rgb = [0u16; 3];
-        for dy in [-0.1875, -0.0625, 0.0625, 0.1875] {
-            for dx in [-0.375, -0.125, 0.125, 0.375] {
-                let Color(r, g, b) = self.sample(x + dx, y + dy * self.geometry.aspect);
-                rgb[0] += r as u16;
-                rgb[1] += g as u16;
-                rgb[2] += b as u16;
+    fn block(&self, x: f32, y: f32) -> (char, Color, Color) {
+        let mut rows = [[0i32; 3]; 8];
+        let mut cols = [[0i32; 3]; 8];
+        let mut corners = [[0i32; 3]; 4];
+        for (i, row) in rows.iter_mut().enumerate() {
+            let py = y + (i as f32 - 3.5) * self.geometry.aspect / 8.0;
+            for (j, col) in cols.iter_mut().enumerate() {
+                let Color(r, g, b) = self.sample(x + (j as f32 - 3.5) / 8.0, py);
+                let corner = &mut corners[(i / 4) * 2 + j / 4];
+                for (k, v) in [r, g, b].into_iter().enumerate() {
+                    row[k] += i32::from(v);
+                    col[k] += i32::from(v);
+                    corner[k] += i32::from(v);
+                }
             }
         }
-        Color(
-            (rgb[0] / 16) as u8,
-            (rgb[1] / 16) as u8,
-            (rgb[2] / 16) as u8,
-        )
+
+        // Fit two colors to the glyph that minimizes squared error over the cell.
+        let total: [i32; 3] = std::array::from_fn(|k| rows.iter().map(|r| r[k]).sum());
+        let mean = |rgb: [i32; 3], n: i32| {
+            let [r, g, b] = rgb.map(|v| ((v + n / 2) / n) as u8);
+            Color(r, g, b)
+        };
+        let mut best = (' ', INK, mean(total, 64));
+        let mut score = 0.0;
+        let mut fit = |ch, fg: [i32; 3], n| {
+            let mut separation = 0.0;
+            for k in 0..3 {
+                let diff = (64 * fg[k] - n * total[k]) as f32;
+                separation += diff * diff;
+            }
+            separation /= (n * (64 - n)) as f32;
+            if separation > score {
+                score = separation;
+                best = (
+                    ch,
+                    mean(fg, n),
+                    mean(std::array::from_fn(|k| total[k] - fg[k]), 64 - n),
+                );
+            }
+        };
+        let mut left = [0; 3];
+        let mut bottom = [0; 3];
+        for i in 0..7 {
+            for k in 0..3 {
+                left[k] += cols[i][k];
+                bottom[k] += rows[7 - i][k];
+            }
+            let n = (i as i32 + 1) * 8;
+            fit(['▏', '▎', '▍', '▌', '▋', '▊', '▉'][i], left, n);
+            fit(['▁', '▂', '▃', '▄', '▅', '▆', '▇'][i], bottom, n);
+        }
+        for (ch, color) in ['▘', '▝', '▖', '▗'].into_iter().zip(corners) {
+            fit(ch, color, 16);
+        }
+        fit(
+            '▚',
+            std::array::from_fn(|k| corners[0][k] + corners[3][k]),
+            32,
+        );
+        best
     }
 
-    fn blocks(&self, cells: &mut Vec<(Color, Color)>) {
+    fn blocks(&self, cells: &mut Vec<(char, Color, Color)>) {
         cells.clear();
         let rect = self.geometry.rect;
         for row in 0..rect.h {
             for col in 0..rect.w {
-                let (x, y) = self.geometry.point(col as f32 + 0.5, row as f32 + 0.25);
-                cells.push((
-                    self.half(x, y),
-                    self.half(x, y + self.geometry.aspect * 0.5),
-                ));
+                let (x, y) = self.geometry.point(col as f32 + 0.5, row as f32 + 0.5);
+                cells.push(self.block(x, y));
             }
         }
     }
@@ -347,7 +390,7 @@ impl Drawing<'_> {
 #[derive(Default)]
 pub(super) struct Renderer {
     last: Option<(usize, Geometry, Option<Slot>)>,
-    blocks: Vec<(Color, Color)>,
+    blocks: Vec<(char, Color, Color)>,
     placed: bool,
 }
 
@@ -376,12 +419,12 @@ impl Renderer {
             let gap = if pixels {
                 0.125
             } else {
-                0.27_f32.min(geometry.band * 0.095)
+                0.24_f32.min(geometry.band * 0.10)
             };
             let aa = if pixels {
                 1.0 / geometry.pixel_scale
             } else {
-                0.22
+                0.14
             };
             let drawing = Drawing {
                 chart,
@@ -400,8 +443,8 @@ impl Renderer {
         }
         if !pixels {
             let rect = geometry.rect;
-            for (i, &(top, bottom)) in self.blocks.iter().enumerate() {
-                canvas.halves(rect.x + i % rect.w, rect.y + i / rect.w, top, bottom);
+            for (i, &(ch, fg, bg)) in self.blocks.iter().enumerate() {
+                canvas.block(rect.x + i % rect.w, rect.y + i / rect.w, ch, fg, bg);
             }
         }
         Ok(())

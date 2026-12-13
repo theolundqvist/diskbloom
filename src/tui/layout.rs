@@ -359,7 +359,7 @@ impl Layout {
         renderer: &mut Renderer,
         out: &mut Vec<u8>,
     ) -> io::Result<()> {
-        let inset = 1 + usize::from(self.spacious);
+        let inset = 1 + usize::from(self.spacious && app.pixels);
         let rect = Rect {
             y: area.y + inset,
             h: area.h - inset * 2,
@@ -871,7 +871,7 @@ impl Layout {
                     lines.push((keys, text.to_owned()));
                 }
                 if super::supports_graphics() {
-                    lines.push(("t", "Toggle pixel graphics / half blocks".to_owned()));
+                    lines.push(("t", "Toggle pixel graphics / text".to_owned()));
                 }
                 "Keyboard & mouse"
             }

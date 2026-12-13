@@ -1,7 +1,7 @@
 use std::ffi::{CStr, CString};
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 use std::ptr::NonNull;
@@ -148,6 +148,23 @@ pub(super) fn stat(fd: RawFd, name: &CStr) -> io::Result<Metadata> {
     })
 }
 
+pub(super) fn child(
+    parent: &OwnedFd,
+    name: &CStr,
+    mount: Mount,
+    inode: u64,
+) -> io::Result<OwnedFd> {
+    let fd = open(parent.as_raw_fd(), name, libc::O_RDONLY)?;
+    let meta = metadata(&fd)?;
+    if meta.mount != mount || meta.inode != inode {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "directory replaced",
+        ));
+    }
+    Ok(fd)
+}
+
 pub(super) struct Directory(NonNull<libc::DIR>);
 
 impl Directory {
@@ -163,16 +180,8 @@ impl Directory {
         unsafe { libc::dirfd(self.0.as_ptr()) }
     }
 
-    pub fn child(&self, name: &CStr, mount: Mount, inode: u64) -> io::Result<Self> {
-        let fd = open(self.fd(), name, libc::O_RDONLY)?;
-        let meta = metadata(&fd)?;
-        if meta.mount != mount || meta.inode != inode {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "directory replaced",
-            ));
-        }
-        Self::from_fd(fd)
+    pub fn pin(&self) -> io::Result<OwnedFd> {
+        unsafe { BorrowedFd::borrow_raw(self.fd()) }.try_clone_to_owned()
     }
 
     pub fn next(&mut self) -> io::Result<Option<&CStr>> {

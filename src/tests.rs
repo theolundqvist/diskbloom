@@ -110,3 +110,59 @@ fn search_is_scoped_to_the_current_directory_and_paginates_in_sort_order() {
     assert_eq!(page.total, 2);
     assert_eq!(page.items[0].name, "b.JPG");
 }
+
+#[test]
+fn parallel_listings_keep_search_scoped_and_count_shared_blocks_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let shared = root.join("original");
+    fs::write(&shared, [1; 32768]).unwrap();
+    let blocks = |path: &Path| fs::symlink_metadata(path).unwrap().blocks() * 512;
+    let mut total = blocks(&shared);
+    for branch in ["east", "west"] {
+        let path = root.join(branch);
+        fs::create_dir(&path).unwrap();
+        for n in 0..300 {
+            fs::hard_link(&shared, path.join(format!("item-{n:03}"))).unwrap();
+        }
+        for n in 0..12 {
+            let child = path.join(format!("nested-{n:02}"));
+            fs::create_dir(&child).unwrap();
+            let file = child.join("item-child");
+            fs::write(&file, [2; 512]).unwrap();
+            total += blocks(&file) + blocks(&child);
+        }
+        total += blocks(&path);
+    }
+    let scan = scan(root);
+    let home = scan.view(&Query::default()).unwrap();
+    assert_eq!(home.current.bytes, total + blocks(root));
+    assert_eq!(home.current.errors, 0);
+    for branch in home.items.iter().filter(|e| e.dir) {
+        let mut query = Query {
+            id: branch.id,
+            limit: 500,
+            ..Query::default()
+        };
+        let children = scan.view(&query).unwrap();
+        assert_eq!(children.total, 312);
+        assert!(
+            children
+                .items
+                .iter()
+                .all(|e| Path::new(&e.path).parent() == Some(Path::new(&branch.path)))
+        );
+        query.search = "item-".into();
+        let hits = scan.view(&query).unwrap();
+        assert_eq!(hits.total, 312);
+        assert!(
+            hits.items
+                .iter()
+                .all(|e| Path::new(&e.path).starts_with(&branch.path))
+        );
+        query.search.push_str("child");
+        let nested = scan.view(&query).unwrap();
+        assert_eq!(nested.total, 12);
+        assert!(nested.items.iter().all(|e| e.name == "item-child"));
+    }
+}

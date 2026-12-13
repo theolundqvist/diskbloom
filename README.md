@@ -8,11 +8,19 @@ Hover over a ring to see a file or folder’s size and share of its parent. Clic
 
 ## Run it
 
-With a current [Rust toolchain](https://rustup.rs/):
+With [Homebrew](https://brew.sh/):
+
+```sh
+brew install theolundqvist/tap/diskbloom
+```
+
+Or build from source with a current [Rust toolchain](https://rustup.rs/):
 
 ```sh
 cargo install --locked --git https://github.com/theolundqvist/diskbloom.git
+```
 
+```sh
 diskbloom ~/Downloads             # terminal
 diskbloom --web ~                 # open the printed URL in a browser
 ```
@@ -38,7 +46,7 @@ Use the mouse or press `Tab` to move from the list onto the rings. Up and down t
 | Show controls | `?` | `?` |
 | Quit | `q` | `Ctrl-C` in the serving terminal |
 
-The terminal draws a high-resolution map with Kitty graphics where supported and uses colored Unicode half blocks elsewhere. Press `v` to switch between the split view, list and map. On narrow terminals the list takes priority.
+Direct Kitty and Ghostty sessions draw a pixel-resolution map. In tmux, Mosh and other text terminals, Diskbloom fits colored Unicode shapes to each cell. A taller pane gives the map more detail. Press `v` to switch between the split view, list and map. On narrow terminals the list takes priority.
 
 ## In the browser
 

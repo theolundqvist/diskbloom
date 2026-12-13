@@ -163,21 +163,35 @@ struct Folder {
     inode: u64,
     bytes: u64,
     errors: u64,
-    first: u32,
+    first: Range<u32>,
+    more: Option<Arc<Vec<Range<u32>>>>,
     children: u32,
     files: u32,
     dirs: u32,
+    end: u32,
 }
 
 impl Folder {
-    // Each directory is listed in full before descending, then its subtree is scanned
-    // depth-first. Both its immediate listings and its entire subtree are contiguous.
-    fn children(&self) -> Range<u32> {
-        self.first..self.first + self.children
+    fn append(&mut self, range: Range<u32>) {
+        if range.is_empty() {
+            return;
+        }
+        if self.children == 0 {
+            self.first = range.clone();
+        } else if self.more.is_none() && self.first.end == range.start {
+            self.first.end = range.end;
+        } else {
+            Arc::make_mut(self.more.get_or_insert_with(Arc::default)).push(range.clone());
+        }
+        self.children += range.end - range.start;
     }
 
-    fn descendants(&self) -> Range<u32> {
-        self.first..self.first + self.files + self.dirs
+    fn children(&self) -> impl Iterator<Item = u32> + '_ {
+        self.first.clone().chain(
+            self.more
+                .iter()
+                .flat_map(|ranges| ranges.iter().cloned().flatten()),
+        )
     }
 }
 
