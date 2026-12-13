@@ -1,7 +1,9 @@
 pub(crate) mod cleanup;
 mod collector;
 mod preview;
+mod timeline;
 pub(crate) use preview::Preview;
+pub(crate) use timeline::TimelinePreview;
 
 use crate::model::{Entry, Query, View};
 use crate::scan::{Scan, identity};
@@ -32,6 +34,8 @@ enum Request {
     },
     View(Query),
     Browse(Query),
+    Timeline(Query),
+    CancelTimeline,
     Hide(Vec<u32>),
     Settle(usize),
     Collect(Vec<u32>),
@@ -104,7 +108,7 @@ fn private_dir() -> io::Result<PathBuf> {
 
 fn endpoint(dir: &Path, root: &Path, id: (u64, u64)) -> PathBuf {
     let mut key = DefaultHasher::new();
-    const INDEX_PROTOCOL: &str = "0.8.0";
+    const INDEX_PROTOCOL: &str = "0.8.1";
     (INDEX_PROTOCOL, root, id).hash(&mut key);
     dir.join(format!("{:016x}.sock", key.finish()))
 }
@@ -116,6 +120,7 @@ fn rpc<T: DeserializeOwned>(input: &mut BufReader<UnixStream>, req: Request) -> 
 
 pub struct Session {
     input: BufReader<UnixStream>,
+    as_of: u64,
     root: PathBuf,
     identity: (u64, u64),
     relative: Vec<u8>,
@@ -136,17 +141,19 @@ impl Session {
             .map_err(io::Error::other)?
             .as_os_str()
             .as_bytes();
-        if !rpc::<bool>(
+        let Some(as_of) = rpc(
             &mut input,
             Request::Open {
                 relative: relative.to_vec(),
                 identity,
             },
-        )? {
+        )?
+        else {
             return Ok(None);
-        }
+        };
         Ok(Some(Self {
             input,
+            as_of,
             root: root.to_owned(),
             identity,
             relative: relative.to_vec(),
@@ -291,8 +298,13 @@ impl Session {
         Ok(state)
     }
 
+    pub fn as_of(&self) -> u64 {
+        self.as_of
+    }
+
     pub fn latest(&mut self) -> io::Result<State> {
-        let state = self.call(Request::Latest)?;
+        let (state, as_of) = self.call(Request::Latest)?;
+        self.as_of = as_of;
         if state != State::Scanning {
             self.pending = None;
             self.shown.clear();
@@ -356,12 +368,13 @@ fn serve(stream: UnixStream, shared: &Mutex<Store>) -> io::Result<()> {
         store.current.clone()
     };
     let Some(mut scope) = scan.scope(&relative, identity) else {
-        return reply(input.get_mut(), Ok(false));
+        return reply(input.get_mut(), Ok(None::<u64>));
     };
-    reply(input.get_mut(), Ok(true))?;
     let mut handoff = None;
+    let mut timeline = None;
     // Keep the cutoff stable while paging or extending a selection.
     let mut as_of = unix_time();
+    reply(input.get_mut(), Ok(Some(as_of)))?;
     loop {
         let req = receive(&mut input)?;
         let out = input.get_mut();
@@ -374,6 +387,14 @@ fn serve(stream: UnixStream, shared: &Mutex<Store>) -> io::Result<()> {
             Request::Browse(mut q) => {
                 q.as_of = as_of;
                 reply(out, Ok(scan.visible().scoped_view(scope, &mut q)))?;
+            }
+            Request::Timeline(mut q) => {
+                q.as_of = as_of;
+                reply(out, timeline::poll(&mut timeline, scan.visible(), scope, q))?;
+            }
+            Request::CancelTimeline => {
+                timeline = None;
+                reply(out, Ok(()))?;
             }
             Request::Hide(ids) => {
                 if handoff.is_some() || ids.is_empty() || ids.len() > 500 || ids.contains(&0) {
@@ -419,12 +440,17 @@ fn serve(stream: UnixStream, shared: &Mutex<Store>) -> io::Result<()> {
                             .current
                             .scope(&relative, identity)
                             .ok_or_else(|| io::Error::other("folder no longer indexed"))?;
+                        timeline = None;
                         scan = store.current.clone();
                         as_of = unix_time();
                     }
                     Ok(store.state(&scan))
                 })();
-                reply(out, state)?;
+                if matches!(req, Request::Latest) {
+                    reply(out, state.map(|state| (state, as_of)))?;
+                } else {
+                    reply(out, state)?;
+                }
             }
         }
     }

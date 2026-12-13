@@ -1,5 +1,6 @@
 use super::{Folder, Index, MAX_PAGE, MAX_SIBLINGS, Matcher, Order, Query, View, best, top, trim};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 #[derive(Default)]
 pub(super) struct Timeline {
@@ -44,6 +45,7 @@ impl Timeline {
         dir: &Folder,
         q: &Query,
         view: &mut View,
+        progress: Option<&super::Progress>,
     ) -> Option<Vec<u32>> {
         let days = q.older_than?;
         let complete = !view.scanning;
@@ -64,8 +66,8 @@ impl Timeline {
                 ..Self::default()
             };
         }
-        if self.examined < dir.end {
-            self.extend(index, dir);
+        if self.examined < dir.end && !self.extend(index, dir, progress) {
+            return None;
         }
         view.timeline.clone_from(&self.bins);
         if q.offset != 0 || q.focus.is_some() {
@@ -103,14 +105,24 @@ impl Timeline {
         }
     }
 
-    fn extend(&mut self, index: &Index, dir: &Folder) {
+    fn extend(&mut self, index: &Index, dir: &Folder, progress: Option<&super::Progress>) -> bool {
         let mut matcher = Matcher {
             needle: &self.term,
             ..Matcher::default()
         };
         let mut pending = vec![(dir, None)];
+        let mut examined = 0u32;
         while let Some((parent, inherited)) = pending.pop() {
             for id in parent.children() {
+                if examined.is_multiple_of(2048)
+                    && let Some(p) = progress
+                {
+                    if p.cancelled.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    p.examined.store(examined, Ordering::Relaxed);
+                }
+                examined += 1;
                 let child = index.folder(id);
                 let mut covered = inherited;
                 if id >= self.examined {
@@ -146,5 +158,6 @@ impl Timeline {
             }
         }
         self.examined = dir.end;
+        true
     }
 }

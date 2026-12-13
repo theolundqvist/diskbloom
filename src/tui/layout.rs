@@ -12,6 +12,7 @@ use super::{App, Hit, Mode, Popup};
 use crate::model::Entry;
 
 const RED: Color = Color(255, 112, 121);
+pub(super) const MAX_HEIGHT: usize = 220;
 
 #[derive(Clone, Copy)]
 pub(super) struct Metrics {
@@ -34,7 +35,7 @@ impl Metrics {
         };
         Ok(Self {
             w: usize::from(cols).min(512),
-            h: usize::from(rows).min(220),
+            h: usize::from(rows).min(MAX_HEIGHT),
             aspect,
             cell,
         })
@@ -248,7 +249,9 @@ impl Layout {
                     }
                     self.list_head(app, c, zones, area);
                 }
-                self.items(app, c, zones, area);
+                if !app.preview_pending() {
+                    self.items(app, c, zones, area);
+                }
                 if deleting {
                     zones.reset();
                     self.confirmation(app, c, zones, area, crown);
@@ -348,6 +351,8 @@ impl Layout {
         }
         let size = if v.capacity != 0 {
             format!("{} used", bytes(used))
+        } else if app.preview_pending() {
+            return;
         } else {
             bytes(app.chart_bytes())
         };
@@ -394,7 +399,7 @@ impl Layout {
             zones.key(at, y, end - at, 'f');
             end = at - 2;
         }
-        if self.chart.is_none() && end >= x + 20 {
+        if self.chart.is_none() && !app.preview_pending() && end >= x + 20 {
             let size = bytes(app.chart_bytes());
             end = c.right(end, y, (end - x) / 2, &size, MINT) - 1;
         } else if self.chart.is_some() && end >= x + 31 {
@@ -500,6 +505,7 @@ impl Layout {
             };
             let motion = &app.motion;
             let (top, size, low, tint) = match motion.phase {
+                _ if app.preview_pending() => ("", "Updating…".to_owned(), "", SUB),
                 Phase::Drain => ("Deleting", motion.seconds(), "Esc cancel", RED),
                 Phase::Review => ("Selected", bytes(motion.amount), "", RED),
                 Phase::Cancel if motion.active() => ("Kept", bytes(motion.amount), "", MINT),
@@ -521,7 +527,9 @@ impl Layout {
                 }
             }
         } else {
-            let desc = if app.view.scanning {
+            let desc = if app.preview_pending() {
+                "Updating…"
+            } else if app.view.scanning {
                 "Scanning…"
             } else if app.view.matched_bytes.is_some() && app.view.total == 0 {
                 "No matches in this folder"
@@ -537,7 +545,7 @@ impl Layout {
             c.center(area.x, middle + 1, area.w, up, up_color, false);
             zones.add(area.x, middle + 1, area.w, Hit::Up);
         }
-        if compact {
+        if compact || app.preview_pending() {
             return Ok(());
         }
         if self.list.is_none()
@@ -654,7 +662,8 @@ impl Layout {
         let Rect { x, y, w, h } = area;
         let end = x + w;
         let q = &app.here.query;
-        let days = q.older_than.unwrap();
+        let timeline = app.timeline.as_ref().unwrap();
+        let days = timeline.days;
         let unit = if days == 1 { "day" } else { "days" };
         let mut label = format!(" {days} {unit} ");
         if label.len() + 11 > w {
@@ -668,12 +677,12 @@ impl Layout {
         let field = c.title(x, y, w, title, INK);
         c.shade(field, y, label.len(), BG.mix(MINT, 0.12));
         let next = c.title(field, y, label.len(), &label, MINT);
-        if app.timeline.as_ref().unwrap().typing() {
+        if timeline.typing() {
             c.put(next - 1, y, '▏', MINT);
         }
         zones.add(field, y, next - field, Hit::Key(KeyCode::Insert));
         if end >= next + 12 {
-            let cutoff = match app.view.modified_before.unwrap() {
+            let cutoff = match app.scan.as_of().saturating_sub(u64::from(days) * 86_400) {
                 0 => "1970-01-01".to_owned(),
                 seconds => modified(seconds),
             };
@@ -709,13 +718,30 @@ impl Layout {
             row += 1;
         }
 
-        let count = app.view.total as u64;
-        let unit = if count == 1 { "match" } else { "matches" };
-        let size = bytes(app.chart_bytes());
-        let mut summary = format!("{} {unit} · {size}", number(count));
-        if width(&summary) > w {
-            summary = format!("{} · {size}", number(count));
-        }
+        let summary = if let Some(checked) = timeline.pending {
+            let activity = timeline.activity();
+            if checked == 0 {
+                format!("{activity}…")
+            } else {
+                let n = number(u64::from(checked));
+                let progress = format!("{activity}…  {n} checked");
+                if width(&progress) <= w {
+                    progress
+                } else {
+                    format!("{n} checked")
+                }
+            }
+        } else {
+            let count = app.view.total as u64;
+            let unit = if count == 1 { "match" } else { "matches" };
+            let size = bytes(app.chart_bytes());
+            let summary = format!("{} {unit} · {size}", number(count));
+            if width(&summary) <= w {
+                summary
+            } else {
+                format!("{} · {size}", number(count))
+            }
+        };
         let next = c.title(x, row, w, &summary, MINT);
         let (field, arrow) = order(&q.sort);
         let mut stop = end;
@@ -739,7 +765,7 @@ impl Layout {
 
     fn histogram(&self, app: &App, c: &mut Canvas, zones: &mut Zones, track: Rect, axis: usize) {
         let bins = &app.view.timeline;
-        let days = app.here.query.older_than.unwrap();
+        let days = app.timeline.as_ref().unwrap().days;
         let span = track.w - 2;
         let groups = span.min(52);
         let cutoff = days.min(365) as usize;
@@ -753,17 +779,19 @@ impl Layout {
         let split = position(groups);
         let marker = position(span);
         let mut bars = [0u64; 53];
-        let mut start = 0;
-        for (i, bar) in bars[..groups].iter_mut().enumerate() {
-            let end = if i + 1 == split {
-                cutoff
-            } else {
-                (i + 1) * 365 / groups
-            };
-            *bar = bins[start..end].iter().sum();
-            start = end;
+        if !bins.is_empty() {
+            let mut start = 0;
+            for (i, bar) in bars[..groups].iter_mut().enumerate() {
+                let end = if i + 1 == split {
+                    cutoff
+                } else {
+                    (i + 1) * 365 / groups
+                };
+                *bar = bins[start..end].iter().sum();
+                start = end;
+            }
+            bars[groups] = bins[365];
         }
-        bars[groups] = bins[365];
         let peak = *bars[..=groups].iter().max().unwrap();
         let tall = axis == track.y + 2;
         let blocks = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -797,7 +825,11 @@ impl Layout {
                 (MINT.mix(COLORS[1], t), MINT)
             };
             if days > 365 && index == groups {
-                let share = fraction(app.chart_bytes(), value) as f32;
+                let share = if app.preview_pending() {
+                    0.0
+                } else {
+                    fraction(app.chart_bytes(), value) as f32
+                };
                 color = muted.mix(color, share);
                 line = LINE.mix(line, share);
             }
@@ -905,7 +937,10 @@ impl Layout {
                 } else {
                     "Empty · Esc to browse"
                 }
-            } else if app.here.query.older_than.is_some() || !app.here.query.search.is_empty() {
+            } else if self.timeline.is_some()
+                || app.here.query.older_than.is_some()
+                || !app.here.query.search.is_empty()
+            {
                 "No matches in this folder"
             } else if app.view.scanning {
                 "Scanning…"
@@ -942,8 +977,10 @@ impl Layout {
             app.chart_bytes()
         };
         let end = area.x + area.w - usize::from(scroll);
-        let full_path =
-            app.review || app.here.query.older_than.is_some() || !app.here.query.search.is_empty();
+        let full_path = app.review
+            || self.timeline.is_some()
+            || app.here.query.older_than.is_some()
+            || !app.here.query.search.is_empty();
         let sort = app.here.query.sort.trim_start_matches('-');
         for i in cur.top..(cur.top + self.rows).min(n) {
             let Some(entry) = app.row(i) else { continue };
@@ -1370,7 +1407,7 @@ impl Layout {
                 1.0
             };
             c.center(start, y, stop - start, msg, BG.mix(INK, alpha), true);
-        } else if app.count() > self.rows && stop > start + 11 {
+        } else if !app.preview_pending() && app.count() > self.rows && stop > start + 11 {
             let indicator = format!(
                 "{} / {}",
                 number((app.cursor().index + 1) as u64),

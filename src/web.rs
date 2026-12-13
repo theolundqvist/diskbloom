@@ -1,9 +1,9 @@
 use crate::cleanup::{COUNTDOWN, nonce};
 use crate::model::{Query, View};
 use crate::session::cleanup::{Plan, Preparation, Status};
-use crate::session::{Session, State};
+use crate::session::{Session, State, TimelinePreview};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Cursor};
 use std::net::Ipv4Addr;
 use std::path::{Component, Path};
@@ -165,6 +165,8 @@ struct Browser {
     key: String,
     epoch: String,
     revisions: HashMap<String, u64>,
+    previews: VecDeque<(Request, Query)>,
+    poll_at: Instant,
     checking: Option<(Request, Preparation)>,
     pending: Option<(String, Plan)>,
     running: bool,
@@ -172,6 +174,98 @@ struct Browser {
 }
 
 impl Browser {
+    fn view(&self, request: Request, view: Option<&View>) -> io::Result<()> {
+        let Some(view) = view else {
+            return fail(request, 404, "Unknown directory");
+        };
+        json(
+            request,
+            &BrowserView {
+                view,
+                epoch: &self.epoch,
+                refreshing: self.refreshing,
+                manager: crate::desktop::manager(),
+            },
+        )
+    }
+
+    fn preview(
+        &mut self,
+        scan: &mut Session,
+        request: Request,
+        query: Option<Query>,
+    ) -> io::Result<()> {
+        let Ok(owner) = revision(&request) else {
+            return fail(request, 400, "Invalid preview revision");
+        };
+        if owner.is_none() && query.is_none() {
+            return fail(request, 400, "Expected a preview revision");
+        }
+        if let Some((writer, seq)) = owner
+            && let Some((index, last)) = self.previews.iter().enumerate().find_map(|(i, (r, _))| {
+                let (client, last) = revision(r).ok()??;
+                (client == writer).then_some((i, last))
+            })
+        {
+            if seq < last {
+                return if query.is_some() {
+                    fail(request, 412, "Preview superseded")
+                } else {
+                    json(request, &serde_json::json!({}))
+                };
+            }
+            let (_, old) = &self.previews[index];
+            if index == 0
+                && query.as_ref().is_none_or(|q| {
+                    !q.timeline
+                        || !old.timeline
+                        || q.id != old.id
+                        || q.sort != old.sort
+                        || q.search != old.search
+                })
+            {
+                scan.cancel_timeline()?;
+            }
+            if let Some(query) = query {
+                let (old, _) = std::mem::replace(&mut self.previews[index], (request, query));
+                return fail(old, 412, "Preview superseded");
+            }
+            let (old, _) = self.previews.remove(index).unwrap();
+            let _ = fail(old, 412, "Preview cancelled");
+        }
+        let Some(query) = query else {
+            return json(request, &serde_json::json!({}));
+        };
+        if self.previews.len() >= 32 {
+            return fail(request, 503, "Too many pending previews");
+        }
+        self.previews.push_back((request, query));
+        Ok(())
+    }
+
+    fn poll_preview(&mut self, scan: &mut Session) -> io::Result<()> {
+        let Some((_, query)) = self.previews.front() else {
+            return Ok(());
+        };
+        if Instant::now() < self.poll_at {
+            return Ok(());
+        }
+        match scan.timeline(query) {
+            Ok(TimelinePreview::Pending(_)) => {
+                self.poll_at = Instant::now() + Duration::from_millis(16);
+                Ok(())
+            }
+            Ok(TimelinePreview::Ready(view)) => {
+                let (request, _) = self.previews.pop_front().unwrap();
+                self.view(request, view.as_deref())
+            }
+            Err(e) => {
+                let (request, _) = self.previews.pop_front().unwrap();
+                fail(request, 500, &e.to_string())
+            }
+        }
+    }
+
     fn cancel_review(&mut self) {
         self.pending = None;
         if let Some((request, _)) = self.checking.take() {
@@ -254,6 +348,9 @@ fn handle(
                 browser.refreshing = scan.latest()? == State::Refreshing;
                 browser.epoch = nonce()?;
                 browser.revisions.clear();
+                for (request, _) in browser.previews.drain(..) {
+                    let _ = fail(request, 409, "Reload the explorer to use the current index");
+                }
             }
             State::Ready => browser.refreshing = false,
             _ => {}
@@ -412,6 +509,7 @@ fn handle(
                 Err(_) => fail(request, 400, "Unknown folder in this map"),
             }
         }
+        "/api/cancel-timeline" => browser.preview(scan, request, None),
         "/api/view" => {
             let Ok(q) = serde_urlencoded::from_str::<Query>(query) else {
                 return fail(request, 400, "Invalid query");
@@ -419,18 +517,10 @@ fn handle(
             if !q.valid() {
                 return fail(request, 400, "Invalid page, depth, sort or age in days");
             }
-            match scan.view(&q)? {
-                Some(view) => json(
-                    request,
-                    &BrowserView {
-                        view: &view,
-                        epoch,
-                        refreshing: browser.refreshing,
-                        manager: crate::desktop::manager(),
-                    },
-                ),
-                None => fail(request, 404, "Unknown directory"),
+            if q.timeline || get("X-Diskbloom-Writer").is_some() {
+                return browser.preview(scan, request, Some(q));
             }
+            browser.view(request, scan.view(&q)?.as_ref())
         }
         "/api/saved" if !query.is_empty() => fail(request, 400, "Unexpected query"),
         "/api/saved" => match scan.saved() {
@@ -445,6 +535,17 @@ fn handle(
     }
 }
 
+fn report(result: io::Result<()>) {
+    if let Err(e) = result
+        && !matches!(
+            e.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        )
+    {
+        eprintln!("diskbloom: {e}");
+    }
+}
+
 pub fn serve(mut scan: Session, port: u16, older_than: Option<u32>) -> io::Result<()> {
     let server = Server::http((Ipv4Addr::LOCALHOST, port)).map_err(io::Error::other)?;
     let addr = server.server_addr().to_ip().unwrap();
@@ -453,6 +554,8 @@ pub fn serve(mut scan: Session, port: u16, older_than: Option<u32>) -> io::Resul
         key: nonce()?,
         epoch: nonce()?,
         revisions: HashMap::new(),
+        previews: VecDeque::new(),
+        poll_at: Instant::now(),
         checking: None,
         pending: None,
         running: false,
@@ -464,15 +567,16 @@ pub fn serve(mut scan: Session, port: u16, older_than: Option<u32>) -> io::Resul
         browser.key
     );
     loop {
-        if let Err(e) = browser.review()
-            && !matches!(
-                e.kind(),
-                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-            )
+        report(browser.review());
+        report(browser.poll_preview(&mut scan));
+        if browser
+            .pending
+            .as_ref()
+            .is_some_and(|(_, plan)| plan.expires <= Instant::now())
         {
-            eprintln!("diskbloom: {e}");
+            browser.pending = None;
         }
-        let request = if browser.checking.is_some() {
+        let request = if browser.checking.is_some() || !browser.previews.is_empty() {
             let Some(request) = server.recv_timeout(Duration::from_millis(16))? else {
                 continue;
             };
@@ -488,13 +592,6 @@ pub fn serve(mut scan: Session, port: u16, older_than: Option<u32>) -> io::Resul
         } else {
             server.recv()?
         };
-        if let Err(e) = handle(request, &mut scan, &hosts, &mut browser)
-            && !matches!(
-                e.kind(),
-                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-            )
-        {
-            eprintln!("diskbloom: {e}");
-        }
+        report(handle(request, &mut scan, &hosts, &mut browser));
     }
 }

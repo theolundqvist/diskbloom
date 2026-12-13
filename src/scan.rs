@@ -11,7 +11,7 @@ use std::io;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,18 @@ pub struct Scan {
 struct Shared {
     index: RwLock<Index>,
     cancelled: AtomicBool,
+}
+
+#[derive(Default)]
+pub(crate) struct Progress {
+    pub examined: AtomicU32,
+    pub cancelled: AtomicBool,
+}
+
+#[derive(Default)]
+pub(crate) struct Viewer {
+    cache: query::Cache,
+    pub progress: Arc<Progress>,
 }
 
 pub fn identity(path: &Path) -> io::Result<(u64, u64)> {
@@ -185,6 +197,15 @@ impl Scan {
     }
 
     pub fn scoped_view(&self, scope: u32, q: &mut Query) -> Option<View> {
+        self.scoped_view_with(scope, q, None)
+    }
+
+    pub(crate) fn scoped_view_with(
+        &self,
+        scope: u32,
+        q: &mut Query,
+        viewer: Option<&mut Viewer>,
+    ) -> Option<View> {
         {
             let index = self.shared.index.read().unwrap();
             if q.id == 0 {
@@ -194,7 +215,7 @@ impl Scan {
             }
             q.id = index.visible_parent(q.id, scope);
         }
-        let mut view = self.view(q)?;
+        let mut view = self.render(q, viewer)?;
         if scope == 0 {
             return Some(view);
         }
@@ -230,7 +251,12 @@ impl Scan {
         entries
     }
 
+    #[cfg(test)]
     pub fn view(&self, q: &Query) -> Option<View> {
+        self.render(q, None)
+    }
+
+    fn render(&self, q: &Query, viewer: Option<&mut Viewer>) -> Option<View> {
         // Only copy page references under the lock. A long search never holds up publishing.
         let index = self.shared.index.read().unwrap().clone();
         if q.id >= index.len {
@@ -268,9 +294,15 @@ impl Scan {
             ..View::default()
         };
         if let Some(dir) = index.folder(q.id) {
-            let mut cache = std::mem::take(&mut *self.cache.lock().unwrap());
-            cache.fill(&index, dir, q, &mut view);
-            *self.cache.lock().unwrap() = cache;
+            if let Some(viewer) = viewer {
+                viewer
+                    .cache
+                    .fill(&index, dir, q, &mut view, Some(&viewer.progress));
+            } else {
+                let mut cache = std::mem::take(&mut *self.cache.lock().unwrap());
+                cache.fill(&index, dir, q, &mut view, None);
+                *self.cache.lock().unwrap() = cache;
+            }
         }
         Some(view)
     }

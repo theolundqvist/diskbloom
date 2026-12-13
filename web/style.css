@@ -193,7 +193,7 @@ select option { background: var(--surface); color: var(--fg); }
 #age-commands button:hover:not(:disabled) { color: var(--fg); }
 .editing :is(.inspector, #shortcuts, #filter, #clear-search, .row .collect, #delete) { display: none; }
 .editing .list-heading { height: clamp(34px, 6vh, 48px); border-bottom: 1px solid var(--line); margin-bottom: .6em; }
-.editing .caption { visibility: hidden; }
+.editing .caption, .pending-age :is(#chart, #hub, #hover, #items, #pages, #empty, #inspector, .caption) { visibility: hidden; }
 .editing .row { pointer-events: none; padding-right: 9px; }
 .editing .entry:disabled { opacity: 1; }
 .editing #empty { min-height: 0; padding: 0; overflow: auto; }

@@ -132,18 +132,18 @@ function restart() {
   location.reload();
 }
 
-async function api(route, args, { signal, post, revision, clear, epoch = view?.epoch } = {}) {
+async function api(route, args, { signal, post, revision, preview, clear, epoch = view?.epoch } = {}) {
   const headers = { 'X-Diskbloom': '1' };
   if (epoch) headers['X-Diskbloom-Epoch'] = epoch;
-  if (revision) {
+  if (revision || preview) {
     headers['X-Diskbloom-Writer'] = writer;
-    headers['X-Diskbloom-Revision'] = String(revision);
-    if (!clear) headers['X-Diskbloom-Preserve-Pending'] = '1';
+    headers['X-Diskbloom-Revision'] = String(revision || preview);
+    if (revision && !clear) headers['X-Diskbloom-Preserve-Pending'] = '1';
   }
   if (post) headers['X-Diskbloom-Key'] = deleteKey;
   const response = await fetch(`/api/${route}?${new URLSearchParams(args)}`, {
     method: post ? 'POST' : 'GET', headers, cache: 'no-store', signal,
-    keepalive: !!revision || route === 'delete' || route === 'ack',
+    keepalive: !!revision || route === 'delete' || route === 'ack' || route === 'cancel-timeline',
   });
   if (!response.ok) {
     const error = new Error(await response.text());
@@ -639,7 +639,6 @@ function accent(entry) {
 
 function renderFolder() {
   const { current, ancestors } = view;
-  $('loading').hidden = true;
   $('plot').classList.add('ready');
   $('hub').hidden = false;
   $('hub').title = ancestors.length ? `Up to ${ancestors.at(-1).name}` : `Scan details for ${current.path}`;
@@ -866,10 +865,13 @@ function syncControls() {
   const hasAge = query.older_than != null;
   $('filter').classList.toggle('applied', hasAge);
   $('filter').title = hasAge ? `${ageLabel()} · Edit filter (f)` : 'Filter by age (f)';
-  if (!editor && history.state?.older_than !== query.older_than) {
+  if ((!editor || editor.applying) && history.state?.older_than !== query.older_than) {
     history.replaceState({ session, position, older_than: query.older_than }, '');
   }
-  if (!editor && (!renderedQuery || query.older_than !== renderedQuery.older_than)) {
+  if (editor?.applying) {
+    $('heading').textContent = `${ageLabel()} · Updating…`;
+    $('heading').title = $('heading').textContent;
+  } else if (!editor && (!renderedQuery || query.older_than !== renderedQuery.older_than)) {
     $('heading').textContent = hasAge ? ageLabel() : 'Contents';
     $('heading').title = $('heading').textContent;
   }
@@ -893,7 +895,8 @@ let position = 0;
 const session = Date.now();
 function readKey() {
   const key = new URLSearchParams(location.hash.slice(1)).get('key');
-  history.replaceState({ session, position, older_than: (editor?.query ?? query).older_than }, '', location.pathname);
+  const saved = editor && !editor.applying ? editor.query : query;
+  history.replaceState({ session, position, older_than: saved.older_than }, '', location.pathname);
   if (key) sessionStorage.setItem('diskbloom-key', key);
   return sessionStorage.getItem('diskbloom-key');
 }
@@ -930,10 +933,14 @@ window.addEventListener('popstate', event => {
   load({ selection: saved.selection, top: saved.top, navigate: true });
 });
 
-function stopLoading() {
+let previewRevision = 0;
+function stopLoading(replacingPreview = false) {
   clearTimeout(pollTimer);
   clearTimeout(searchTimer);
   pendingView?.controller.abort();
+  if (pendingView?.preview && !replacingPreview) {
+    api('cancel-timeline', {}, { preview: pendingView.preview }).catch(error => console.warn('Could not cancel preview:', error));
+  }
   pendingView = null;
 }
 
@@ -943,7 +950,7 @@ function connectionError(message, retry) {
   $('retry').onclick = retry;
 }
 
-async function fillSkippedPages(request, data, signal) {
+async function fillSkippedPages(request, data, signal, preview) {
   const selection = range;
   const anchor = selection.anchor - selection.anchor % limit;
   const start = Math.min(anchor, request.offset) + limit;
@@ -951,7 +958,7 @@ async function fillSkippedPages(request, data, signal) {
   if (end - start >= maxSelection) return;
   for (let offset = start; offset < end; offset += limit) {
     if (selection.pages.has(offset)) continue;
-    const page = await api('view', { ...request, offset, depth: 1 }, { signal, epoch: data.epoch });
+    const page = await api('view', { ...request, offset, depth: 1 }, { signal, epoch: data.epoch, preview });
     if (signal.aborted || range !== selection) return;
     if (page.scanning !== data.scanning || page.scanned !== data.scanned || page.total !== data.total || page.items.length !== limit) return cancelRange();
     selection.pages.set(offset, page.items);
@@ -959,10 +966,19 @@ async function fillSkippedPages(request, data, signal) {
 }
 
 async function load(options = {}) {
-  stopLoading();
+  const preview = editor || query.older_than || options.background ? ++previewRevision : null;
+  stopLoading(!!preview);
   if (!options.poll && !options.rangePage && !range?.review) cancelRange();
   const controller = new AbortController();
-  pendingView = { controller, options };
+  pendingView = { controller, options, preview };
+  if (editor?.timer) {
+    clearTimeout(editor.timer);
+    editor.timer = null;
+  }
+  if (editor && options.resolve) {
+    editor.snapshot = null;
+    pendingAge();
+  }
   syncControls();
   $('connection').hidden = true;
   $('items').setAttribute('aria-busy', 'true');
@@ -978,12 +994,13 @@ async function load(options = {}) {
       epoch = current.epoch;
     }
     if (!view) cleanup = await api('cleanup', {}, { signal });
-    const params = editor ? { ...request, timeline: true } : options.reveal ? { ...request, focus: options.reveal } : request;
-    data = await api('view', params, { signal, epoch });
+    const params = options.reveal ? { ...request, focus: options.reveal } :
+      request.older_than && !request.offset ? { ...request, timeline: true } : request;
+    data = await api('view', params, { signal, epoch, preview });
     if (options.reveal) request = { ...request, offset: data.offset };
     if (signal.aborted || restarting) return;
     if (options.rangePage && range && !range.review && view.epoch === data.epoch) {
-      await fillSkippedPages(request, data, signal);
+      await fillSkippedPages(request, data, signal, preview);
     }
     if (!view || view.epoch !== data.epoch) {
       collectionRead?.abort();
@@ -996,6 +1013,10 @@ async function load(options = {}) {
     pendingView = null;
     $('loading').hidden = true;
     $('items').removeAttribute('aria-busy');
+    if (editor) {
+      $('heading').textContent = 'Could not update filter';
+      $('heading').setAttribute('aria-busy', 'false');
+    }
     connectionError(data ? `Cannot load the collector: ${error.message}` :
       'Cannot reach the scan. Make sure Diskbloom is still running.', () => load(options));
     return;
@@ -1017,6 +1038,11 @@ async function load(options = {}) {
 }
 
 function present(request, data, options, saved, cleanup) {
+  if (editor?.applying) closeTimeline();
+  document.body.classList.remove('pending-age');
+  $('heading').setAttribute('aria-busy', 'false');
+  $('loading').hidden = true;
+  $('review').inert = $('delete').inert = !!editor;
   const previous = view;
   const sameEpoch = previous?.epoch === data.epoch;
   const sameFolder = previous?.current.path === data.current.path;
@@ -1052,7 +1078,6 @@ function present(request, data, options, saved, cleanup) {
   if (editor) {
     if (data.modified_before) editor.asOf = data.modified_before + query.older_than * 86400;
     drawTimeline();
-    previewDays();
   } else delete data.timeline;
   if (cleanup?.state === 'running') {
     const task = deletion = { executing: true };
@@ -1099,6 +1124,7 @@ function present(request, data, options, saved, cleanup) {
   } else if (previous !== data && previous?.scanning && !previous.refreshing) refreshCollection(!data.scanning);
   if (cleanup?.state === 'finished') showReceipt(cleanup);
   if (data.scanning || data.refreshing) pollTimer = setTimeout(() => load({ keep: true, poll: true }), 850);
+  if (editor) previewDays();
 }
 
 const presets = [7, 30, 90, 180, 365, 730];
@@ -1156,27 +1182,38 @@ function showCutoff() {
   }
 }
 
+function pendingAge() {
+  document.body.classList.add('pending-age');
+  if ($('loading').hidden) {
+    $('loading').lastChild.textContent = 'Updating…';
+    $('loading').hidden = false;
+  }
+  $('review').inert = $('delete').inert = $('items').inert = true;
+  $('heading').textContent = $('heading').title = 'Updating…';
+  $('heading').setAttribute('aria-busy', 'true');
+}
+
 function previewDays(value, initial = false) {
   if (value !== undefined) {
     daysInput.value = value;
     if (document.activeElement === daysInput) daysInput.select();
   }
   showCutoff();
+  const days = Number(daysInput.value);
   if (initial) {
-    query = { ...query, older_than: Number(daysInput.value), offset: 0 };
-    $('heading').textContent = 'Updating…';
+    query = { ...query, older_than: days, offset: 0 };
+    pendingAge();
     return load();
   }
-  const changed = !$('apply-age').disabled && query.older_than !== Number(daysInput.value);
-  $('heading').setAttribute('aria-busy', Boolean(changed || pendingView));
-  if (editor.timer || pendingView || !changed) return;
+  const changed = !$('apply-age').disabled && query.older_than !== days;
+  $('heading').setAttribute('aria-busy', changed || !!pendingView);
+  if (!changed || pendingView || editor.timer) return;
   editor.timer = setTimeout(() => {
     editor.timer = null;
-    const days = Number(daysInput.value);
-    if ($('apply-age').disabled || query.older_than === days) return;
-    query = { ...query, older_than: days, offset: 0 };
+    if (!validDays(daysInput.value) || query.older_than === Number(daysInput.value)) return;
+    query = { ...query, older_than: Number(daysInput.value), offset: 0 };
     load();
-  }, 40);
+  }, 32);
 }
 
 function showTimeline(open) {
@@ -1186,30 +1223,37 @@ function showTimeline(open) {
   $('heading').setAttribute('aria-live', open ? 'polite' : 'off');
   $('heading').setAttribute('aria-busy', open);
   for (const control of document.querySelectorAll('.sorting, .search-box, #pages, #empty, #help, #status, #disk, #review, #delete, #cleanup')) {
-    control.inert = open;
+    control.inert = !!editor;
   }
   document.querySelector('.map').inert = $('inspector').inert = $('items').inert = true;
 }
 
 function openTimeline(keyboard = false) {
-  if (!view || editor || deletion || range || !$('cleanup-info').hidden || document.querySelector('dialog[open]')) return;
-  remember();
-  const current = query === renderedQuery;
-  editor = {
-    query, asOf: Math.floor(Date.now() / 1000),
-    snapshot: current && !view.scanning && !view.refreshing ? view : null,
-    restore: current ? {
-      selection: selected?.path, top: $('items').scrollTop, scroll: window.scrollY,
-      keyboard: $('items').contains(document.activeElement),
-    } : pendingView?.options ?? {},
-  };
-  if (pulseTimer) {
-    clearPulse();
-    map.clearPick();
+  if (!view || deletion || range || !$('cleanup-info').hidden || document.querySelector('dialog[open]')) return;
+  if (editor?.applying) {
+    editor.applying = false;
+    showTimeline(true);
+    $('heading').textContent = $('heading').title = 'Updating…';
+  } else {
+    if (editor) return;
+    remember();
+    const current = query === renderedQuery;
+    editor = {
+      query, asOf: Math.floor(Date.now() / 1000),
+      snapshot: current && !projectionChanged && !pendingView?.options.resolve ? view : null,
+      restore: current ? {
+        selection: selected?.path, top: $('items').scrollTop, scroll: window.scrollY,
+        keyboard: $('items').contains(document.activeElement),
+      } : pendingView?.options ?? {},
+    };
+    if (pulseTimer) {
+      clearPulse();
+      map.clearPick();
+    }
+    showTimeline(true);
+    $('age-bars').style.removeProperty('clip-path');
+    previewDays(query.older_than ?? 90, true);
   }
-  showTimeline(true);
-  $('age-bars').style.removeProperty('clip-path');
-  previewDays(query.older_than ?? 90, true);
   if (compact.matches) window.scrollTo({ top: 0, behavior: 'instant' });
   (keyboard ? daysInput : scrub).focus({ preventScroll: true });
 }
@@ -1222,23 +1266,34 @@ function closeTimeline() {
 
 function finishTimeline(action) {
   if (!editor || (action === 'apply' && $('apply-age').disabled)) return;
+  const days = Number(daysInput.value);
+  const changed = query.older_than !== days;
+  if (action === 'apply' && (changed || pendingView || query !== renderedQuery)) {
+    if (changed) query = { ...query, older_than: days, offset: 0 };
+    editor.applying = true;
+    showTimeline(false);
+    pendingAge();
+    historyEntries[position].query = query;
+    if (changed || !pendingView) return load();
+    syncControls();
+    return;
+  }
   const { query: original, snapshot, restore } = editor;
   closeTimeline();
   let options = {}, cached;
   if (action === 'cancel') {
     query = original;
     options = restore;
-    if (snapshot?.epoch === view.epoch && !view.scanning && !view.refreshing && !pendingView?.options.resolve) cached = snapshot;
+    if (snapshot?.epoch === view.epoch && !projectionChanged) cached = snapshot;
   } else if (action === 'clear') {
     query = { ...query, offset: 0 };
     delete query.older_than;
-  } else if (query.older_than !== Number(daysInput.value)) {
-    query = { ...query, older_than: Number(daysInput.value), offset: 0 };
-  } else if (pendingView) {
-    syncControls();
-    return;
-  } else if (query === renderedQuery) cached = view;
-  if (!cached) return load(options);
+    if (!original.older_than && !original.offset && snapshot?.epoch === view.epoch) cached = snapshot;
+  } else cached = view;
+  if (!cached) {
+    pendingAge();
+    return load({ ...options, background: true });
+  }
   stopLoading();
   syncControls();
   $('connection').hidden = true;
@@ -1248,6 +1303,13 @@ function finishTimeline(action) {
 function timelineKey(event) {
   const { key, target } = event;
   if (event.ctrlKey) return;
+  if (editor.applying) {
+    if (key === 'Escape') finishTimeline('cancel');
+    else if (key === 'f' && !event.repeat) openTimeline(true);
+    else return;
+    event.preventDefault();
+    return;
+  }
   const current = validDays(daysInput.value) ? Number(daysInput.value) : query.older_than;
   if (key === 'Enter' && target.matches('button')) {
     if (event.repeat) event.preventDefault();
@@ -1508,7 +1570,7 @@ function properties(list, pairs) {
 
 let inspected;
 function details(entry) {
-  if (editor) return;
+  if (editor || $('items').inert) return;
   cancelRange();
   inspected = entry;
   const dialog = $('details');
@@ -1685,7 +1747,7 @@ function ids() {
 }
 
 function saveCollection(next, clear = false) {
-  if (editor || restarting || deletion) return;
+  if (editor || $('items').inert || restarting || deletion) return;
   if (!deleteKey) return report($('delete-hint').textContent);
   collectionRead?.abort();
   retrySave = null;
@@ -1836,7 +1898,7 @@ $('collection').onclose = () => {
   if (range?.review) cancelRange();
 };
 $('review').onclick = () => {
-  if (editor) return;
+  if (editor || $('items').inert) return;
   cancelRange();
   renderCollection();
   $('collection').showModal();
@@ -1897,7 +1959,7 @@ function cancelDelete() {
 }
 
 async function beginDelete() {
-  if (editor || range || deletion || restarting || !collected.length) return;
+  if (editor || $('items').inert || range || deletion || restarting || !collected.length) return;
   if (!deleteKey) return report($('delete-hint').textContent);
   if (retrySave) return report('Save the collector before deleting.', retrySave);
   if (pulseTimer) clearPulse();
@@ -2107,7 +2169,10 @@ $('delete-dialog').oncancel = event => {
   event.preventDefault();
   cancelDelete();
 };
-window.addEventListener('pagehide', cancelDelete);
+window.addEventListener('pagehide', () => {
+  cancelDelete();
+  stopLoading();
+});
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) cancelDelete();
 });
@@ -2131,6 +2196,7 @@ window.addEventListener('keydown', event => {
   if (event.isComposing || event.metaKey || event.altKey) return;
   const dialog = document.querySelector('dialog[open]');
   if (editor && !dialog) return timelineKey(event);
+  if (!dialog && $('items').inert && target !== $('search') && key !== 'f' && key !== 'Escape') return;
   const review = target.closest('#collection');
   if (event.ctrlKey) {
     if (target === $('search') && key === 'u' && !event.shiftKey) {

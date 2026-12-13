@@ -240,9 +240,7 @@ impl<'a> App<'a> {
         if self.review {
             self.marks.get(index)
         } else {
-            self.view
-                .items
-                .get(index.checked_sub(self.here.query.offset)?)
+            self.view.items.get(index.checked_sub(self.view.offset)?)
         }
     }
 
@@ -320,7 +318,7 @@ impl<'a> App<'a> {
         self.reload(track, false)
     }
 
-    fn reload(&mut self, track: Option<u32>, changed: bool) -> io::Result<()> {
+    fn set_view(&mut self, view: View, changed: bool) -> View {
         fn same_arcs(a: &[Entry], b: &[Entry]) -> bool {
             a.len() == b.len()
                 && a.iter().zip(b).all(|(a, b)| {
@@ -329,17 +327,14 @@ impl<'a> App<'a> {
         }
 
         let arc = self.arc.map(|s| self.chart.get(s).id);
-        let scanning = self.view.scanning;
-        let scanned = self.view.scanned;
-        let view = self.here.read(self.scan)?;
         let rebuild = changed
-            || scanning
+            || self.view.scanning
             || self.view.current.id != view.current.id
             || self.chart.depth() != self.here.query.depth
             || self.view.current.bytes != view.current.bytes
             || self.view.matched_bytes != view.matched_bytes
             || !same_arcs(&self.view.chart, &view.chart);
-        self.view = view;
+        let old = std::mem::replace(&mut self.view, view);
         if rebuild {
             self.chart.update(&self.view, self.here.query.depth);
             if matches!(self.motion.phase, Phase::Pick | Phase::Undo) {
@@ -347,6 +342,14 @@ impl<'a> App<'a> {
             }
             self.arc = arc.and_then(|id| self.chart.find(id));
         }
+        old
+    }
+
+    fn reload(&mut self, track: Option<u32>, changed: bool) -> io::Result<()> {
+        let scanning = self.view.scanning;
+        let scanned = self.view.scanned;
+        let view = self.here.read(self.scan)?;
+        self.set_view(view, changed);
         if scanning
             && (!self.view.scanning || scanned != self.view.scanned)
             && self.anchor.take().is_some()
@@ -503,13 +506,18 @@ impl<'a> App<'a> {
         Ok(())
     }
 
-    fn fit(&mut self, page: usize) -> io::Result<()> {
+    fn fit(&mut self, page: usize, returning: bool) -> io::Result<()> {
         self.page = page.max(1);
-        if self.reviewing_delete() {
+        if self.reviewing_delete() || self.timeline.is_some() {
             return Ok(());
         }
         if self.review {
             self.review_cursor.fit(self.marks.len(), self.page);
+            return Ok(());
+        }
+        if returning {
+            let cached = self.page.min(self.view.items.len()).max(1);
+            self.here.cursor.fit(self.view.total, cached);
             return Ok(());
         }
         self.here.cursor.fit(self.view.total, self.page);
@@ -1178,7 +1186,7 @@ impl<'a> App<'a> {
                 && !(key.kind == KeyEventKind::Repeat
                     && matches!(key.code, Enter | Char('f' | 'x')))
             {
-                self.timeline_key(key.code)?;
+                self.timeline_key(key.code);
             }
             return Ok(());
         }
@@ -1381,7 +1389,7 @@ impl<'a> App<'a> {
             Char('R') => {
                 self.update(true)?;
             }
-            Char('f') => self.open_timeline()?,
+            Char('f') => self.open_timeline(),
             Char('/') => {
                 if self.mode == Mode::Chart {
                     self.mode = Mode::Split;
@@ -1455,7 +1463,7 @@ impl<'a> App<'a> {
         use MouseEventKind::*;
         let hit = zones.pick(mouse.column as usize, mouse.row as usize, self);
         if self.timeline.is_some() {
-            return self.timeline_mouse(mouse, hit, zones);
+            return Ok(self.timeline_mouse(mouse, hit, zones));
         }
         if self.reviewing_delete() {
             match mouse.kind {
@@ -1622,24 +1630,32 @@ pub fn run(scan: &mut Session, older_than: Option<u32>) -> io::Result<()> {
     let mut out = Vec::new();
     let mut refresh = Instant::now() + REFRESH;
     let mut dirty = true;
+    let mut picking = false;
     while !app.quit && !STOP.load(Ordering::Relaxed) {
         let now = Instant::now();
         dirty |= app.start_due() || app.poll_review();
-        let preview = app.preview_at();
-        if preview.is_some_and(|at| now >= at) {
-            app.preview_days()?;
-            dirty = true;
+        if picking && app.preview_at().is_some_and(|at| now >= at) {
+            dirty |= app.preview_days();
+        }
+        let returning = picking && app.timeline.is_none();
+        if returning {
+            refresh = now + REFRESH;
         }
         if now >= refresh {
-            if app.reviewing_delete() {
+            if app.timeline.is_some() {
+                app.refresh_timeline(now);
+            } else if app.reviewing_delete() {
                 dirty |= app.deadline().is_some();
             } else if app.deleting && app.poll_cleanup() {
                 dirty = true;
-            } else if app.view.scanning && app.anchor.is_none() && preview.is_none() {
+            } else if app.view.scanning && app.anchor.is_none() {
                 app.refresh()?;
                 dirty = true;
+            } else if !app.view.scanning && app.state == State::Scanning {
+                app.restore_marks();
+                app.state = app.scan.status()?;
+                dirty = true;
             } else if app.anchor.is_none()
-                && app.timeline.is_none()
                 && app.motion.phase != Phase::Done
                 && matches!(app.state, State::Refreshing | State::Updated)
             {
@@ -1675,12 +1691,13 @@ pub fn run(scan: &mut Session, older_than: Option<u32>) -> io::Result<()> {
             app.notice = None;
             dirty = true;
         }
-        if dirty && app.preview_at().is_none() {
+        if dirty {
+            picking = app.timeline.is_some();
             app.wide = metrics.w >= 72 && metrics.h >= 17;
             app.motion.next =
                 Instant::now() + Duration::from_millis(if app.pixels { 42 } else { 30 });
             let layout = Layout::new(&app, metrics);
-            app.fit(layout.page())?;
+            app.fit(layout.page(), returning)?;
             app.release
                 .as_mut()
                 .unwrap_or(&mut app.chart)
@@ -1732,7 +1749,8 @@ pub fn run(scan: &mut Session, older_than: Option<u32>) -> io::Result<()> {
             .map_or(refresh, |deadline| deadline.min(refresh));
         if let Some(at) = app.preview_at() {
             wake = wake.min(at);
-        } else if drawing {
+        }
+        if drawing {
             wake = wake.min(app.motion.next);
         }
         if matches!(app.popup, Some(Popup::Preparing { .. })) {
@@ -1784,6 +1802,9 @@ pub fn run(scan: &mut Session, older_than: Option<u32>) -> io::Result<()> {
             }
             _ => {}
         }
+    }
+    if app.timeline.is_some() {
+        app.scan.cancel_timeline()?;
     }
     Ok(())
 }

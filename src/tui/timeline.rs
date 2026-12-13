@@ -3,19 +3,23 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 
-use super::{App, Cursor, Hit, Zones};
+use super::{App, Cursor, Hit, State, Status, Zones};
+use crate::model::{Query, View};
+use crate::session::TimelinePreview;
 
 const PRESETS: [u32; 6] = [7, 30, 90, 180, 365, 730];
 
 pub(super) struct Timeline {
-    prior: Option<u32>,
+    query: Query,
+    original: Option<View>,
     cursor: Cursor,
-    offset: usize,
-    limit: usize,
     arc: Option<u32>,
-    days: u32,
+    pub(super) days: u32,
     typed_from: Option<u32>,
     due: Option<Instant>,
+    pub(super) pending: Option<u32>,
+    applying: bool,
+    watching_cleanup: bool,
     dragging: bool,
 }
 
@@ -24,79 +28,148 @@ impl Timeline {
         self.typed_from.is_some()
     }
 
-    fn change(&mut self, days: u32, loaded: Option<u32>, typing: bool) {
+    pub(super) fn activity(&self) -> &'static str {
+        if !self.query.timeline {
+            "Clearing age"
+        } else if self.applying {
+            "Applying"
+        } else {
+            "Filtering"
+        }
+    }
+
+    fn change(&mut self, days: u32, typing: bool) {
         if typing {
             self.typed_from.get_or_insert(self.days);
         } else {
             self.typed_from = None;
         }
+        if self.query.older_than == Some(days) {
+            return;
+        }
         self.days = days;
-        if loaded == Some(days) {
-            self.due = None;
-        } else if typing {
+        self.query.older_than = Some(days);
+        self.query.timeline = true;
+        self.applying = false;
+        self.pending = Some(0);
+        if typing {
             self.due = Some(Instant::now() + Duration::from_millis(70));
-        } else if self.due.is_none() {
-            self.due = Some(Instant::now() + Duration::from_millis(32));
+        } else {
+            self.due
+                .get_or_insert(Instant::now() + Duration::from_millis(32));
         }
     }
 }
 
 impl App<'_> {
-    pub(super) fn open_timeline(&mut self) -> io::Result<()> {
-        let q = &mut self.here.query;
+    pub(super) fn open_timeline(&mut self) {
+        self.finish_reflow();
+        let q = &self.here.query;
         let days = q.older_than.unwrap_or(90);
         self.timeline = Some(Timeline {
-            prior: q.older_than,
+            query: Query {
+                offset: 0,
+                limit: q.limit.max(super::layout::MAX_HEIGHT),
+                older_than: Some(days),
+                timeline: true,
+                ..q.clone()
+            },
+            original: None,
             cursor: self.here.cursor,
-            offset: q.offset,
-            limit: q.limit,
             arc: self.arc.map(|slot| self.chart.get(slot).id),
             days,
             typed_from: None,
-            due: None,
+            due: Some(Instant::now()),
+            pending: Some(0),
+            applying: false,
+            watching_cleanup: self.deleting,
             dragging: false,
         });
-        q.timeline = true;
-        q.older_than = Some(days);
-        self.reset_filter()
+    }
+
+    pub(super) fn preview_pending(&self) -> bool {
+        self.timeline.as_ref().is_some_and(|t| t.pending.is_some())
     }
 
     pub(super) fn preview_at(&self) -> Option<Instant> {
         self.timeline.as_ref()?.due
     }
 
-    pub(super) fn preview_days(&mut self) -> io::Result<()> {
+    pub(super) fn refresh_timeline(&mut self, now: Instant) {
         let timeline = self.timeline.as_mut().unwrap();
-        timeline.due = None;
-        self.here.query.older_than = Some(timeline.days);
-        self.reset_filter()
+        if self.view.scanning {
+            timeline.due.get_or_insert(now);
+        }
+        if timeline.watching_cleanup
+            && matches!(
+                self.scan.cleanup_status(),
+                Ok(Status::Finished(_) | Status::Idle)
+            )
+        {
+            timeline.watching_cleanup = false;
+            timeline.due = Some(now);
+        }
     }
 
-    fn close_timeline(&mut self, key: KeyCode) -> io::Result<()> {
-        let timeline = self.timeline.take().unwrap();
-        let q = &mut self.here.query;
-        q.timeline = false;
-        self.hover = None;
-        if key == KeyCode::Esc {
-            self.here.cursor = timeline.cursor;
-            if q.older_than != timeline.prior
-                || q.offset != timeline.offset
-                || q.limit != timeline.limit
-            {
-                q.older_than = timeline.prior;
-                q.offset = timeline.offset;
-                q.limit = timeline.limit;
-                self.load(None)?;
+    pub(super) fn preview_days(&mut self) -> bool {
+        let timeline = self.timeline.as_mut().unwrap();
+        let result = self.scan.timeline(&timeline.query);
+        let view = match result {
+            Ok(TimelinePreview::Pending(checked)) => {
+                timeline.due = Some(Instant::now() + Duration::from_millis(16));
+                if let Some(last) = &mut timeline.pending
+                    && *last != checked
+                {
+                    *last = checked;
+                    return true;
+                }
+                return false;
             }
-            self.arc = timeline.arc.and_then(|id| self.chart.find(id));
-        } else if key == KeyCode::Char('x') {
-            q.older_than = None;
-            self.reset_filter()?;
-        } else if timeline.due.is_some() {
-            q.older_than = Some(timeline.days);
-            self.reset_filter()?;
+            Ok(TimelinePreview::Ready(Some(view))) => view,
+            other => {
+                let error = other
+                    .err()
+                    .unwrap_or_else(|| io::Error::other("Unknown directory"));
+                self.cancel_timeline();
+                self.notify(format!("Cannot preview age: {error}"));
+                return true;
+            }
+        };
+        let original = self.set_view(*view, false);
+        let timeline = self.timeline.as_mut().unwrap();
+        timeline.original.get_or_insert(original);
+        timeline.due = None;
+        timeline.pending = None;
+        self.here.cursor = Cursor::default();
+        self.arc = None;
+        if timeline.applying {
+            self.apply_timeline();
         }
-        Ok(())
+        true
+    }
+
+    fn apply_timeline(&mut self) {
+        let mut timeline = self.timeline.take().unwrap();
+        timeline.query.timeline = false;
+        timeline.query.id = self.view.current.id;
+        self.here.query = timeline.query;
+        self.hover = None;
+        if self.state == State::Scanning && !self.view.scanning {
+            self.marks_loaded = false;
+        }
+    }
+
+    fn cancel_timeline(&mut self) {
+        let timeline = self.timeline.take().unwrap();
+        if let Some(view) = timeline.original {
+            self.set_view(view, false);
+        }
+        self.here.cursor = timeline.cursor;
+        self.arc = timeline.arc.and_then(|id| self.chart.find(id));
+        self.hover = None;
+        if let Err(error) = self.scan.cancel_timeline() {
+            self.notify(format!("Cannot cancel preview: {error}"));
+        }
     }
 
     pub(super) fn paste_days(&mut self, text: &str) {
@@ -105,16 +178,13 @@ impl App<'_> {
             && let Ok(days @ 1..) = text.parse::<u32>()
         {
             self.notice = None;
-            self.timeline
-                .as_mut()
-                .unwrap()
-                .change(days, self.here.query.older_than, true);
+            self.timeline.as_mut().unwrap().change(days, true);
         } else {
             self.notify("Paste a positive number of days");
         }
     }
 
-    pub(super) fn timeline_key(&mut self, key: KeyCode) -> io::Result<()> {
+    pub(super) fn timeline_key(&mut self, key: KeyCode) {
         use KeyCode::*;
         self.notice = None;
         self.hover = None;
@@ -122,7 +192,23 @@ impl App<'_> {
         let now = timeline.days;
         let mut typing = false;
         let days = match key {
-            Esc | Enter | Char('f' | 'x') => return self.close_timeline(key),
+            Esc => return self.cancel_timeline(),
+            Enter | Char('f' | 'x') => {
+                if key == Char('x') {
+                    if self.here.query.older_than.is_none() {
+                        return self.cancel_timeline();
+                    }
+                    timeline.query.older_than = None;
+                    timeline.query.timeline = false;
+                    timeline.pending = Some(0);
+                } else if timeline.due.is_none() {
+                    return self.apply_timeline();
+                }
+                timeline.applying = true;
+                timeline.pending.get_or_insert(0);
+                timeline.due = Some(Instant::now());
+                return;
+            }
             Char(digit @ '0'..='9') => {
                 let base = if timeline.typing() { now } else { 0 };
                 let Some(days) = base
@@ -130,17 +216,17 @@ impl App<'_> {
                     .and_then(|n| n.checked_add(digit as u32 - '0' as u32))
                 else {
                     self.notify("Too many days");
-                    return Ok(());
+                    return;
                 };
                 if days == 0 {
-                    return Ok(());
+                    return;
                 }
                 typing = true;
                 days
             }
             Backspace => {
                 let Some(before) = timeline.typed_from else {
-                    return Ok(());
+                    return;
                 };
                 typing = now >= 10;
                 if typing { now / 10 } else { before }
@@ -152,12 +238,11 @@ impl App<'_> {
             Insert => {
                 timeline.typed_from = None;
                 self.notify("Type or paste a number of days");
-                return Ok(());
+                return;
             }
-            _ => return Ok(()),
+            _ => return,
         };
-        timeline.change(days, self.here.query.older_than, typing);
-        Ok(())
+        timeline.change(days, typing);
     }
 
     pub(super) fn timeline_mouse(
@@ -165,7 +250,7 @@ impl App<'_> {
         mouse: MouseEvent,
         hit: Option<Hit>,
         zones: &Zones,
-    ) -> io::Result<bool> {
+    ) -> bool {
         use MouseEventKind::*;
         let timeline = self.timeline.as_mut().unwrap();
         let day = match mouse.kind {
@@ -174,42 +259,42 @@ impl App<'_> {
                 match hit {
                     Some(Hit::Day(day)) => day,
                     Some(Hit::Key(key)) => {
-                        self.timeline_key(key)?;
-                        return Ok(true);
+                        self.timeline_key(key);
+                        return true;
                     }
-                    _ => return Ok(false),
+                    _ => return false,
                 }
             }
             Drag(MouseButton::Left) if timeline.dragging => {
                 let Some(day) = zones.day(mouse.column as usize) else {
-                    return Ok(false);
+                    return false;
                 };
                 day
             }
             Up(MouseButton::Left) => {
                 timeline.dragging = false;
-                return Ok(false);
+                return false;
             }
             ScrollUp | ScrollDown => {
                 self.timeline_key(if mouse.kind == ScrollUp {
                     KeyCode::Up
                 } else {
                     KeyCode::Down
-                })?;
-                return Ok(true);
+                });
+                return true;
             }
             Moved => {
                 timeline.dragging = false;
                 let hover = hit.filter(|h| matches!(h, Hit::Key(_)));
                 let changed = self.hover != hover;
                 self.hover = hover;
-                return Ok(changed);
+                return changed;
             }
-            _ => return Ok(false),
+            _ => return false,
         };
         self.notice = None;
         self.hover = None;
-        timeline.change(day, self.here.query.older_than, false);
-        Ok(true)
+        timeline.change(day, false);
+        true
     }
 }

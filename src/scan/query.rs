@@ -1,6 +1,6 @@
 mod timeline;
 
-use super::{Folder, Index, append_display};
+use super::{Folder, Index, Progress, append_display};
 use crate::model::{Entry, Query, View};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -43,7 +43,14 @@ struct Largest {
 }
 
 impl Cache {
-    pub fn fill(&mut self, index: &Index, dir: &Folder, q: &Query, view: &mut View) {
+    pub fn fill(
+        &mut self,
+        index: &Index,
+        dir: &Folder,
+        q: &Query,
+        view: &mut View,
+        progress: Option<&Progress>,
+    ) {
         if self.root != q.id {
             *self = Self {
                 root: q.id,
@@ -53,11 +60,14 @@ impl Cache {
         let preview = if q.timeline {
             self.timeline
                 .get_or_insert_default()
-                .preview(index, dir, q, view)
+                .preview(index, dir, q, view, progress)
         } else {
             self.timeline = None;
             None
         };
+        if progress.is_some_and(|p| p.cancelled.load(std::sync::atomic::Ordering::Relaxed)) {
+            return;
+        }
         if preview.is_none() {
             self.listing.fill(index, dir, q, view);
         }
