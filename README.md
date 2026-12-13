@@ -4,7 +4,7 @@ See where your disk space went. Explore the same folders in a **native terminal 
 
 Hover over a ring to see a file or folder’s size and share of its parent. Click any visible folder, even several rings out, to jump straight to it. Click the center to go back up.
 
-![Diskbloom in a browser: hovering over a project, jumping into a folder of renders and returning to the root](assets/zoom.gif)
+![Diskbloom in a browser: exploring a project and collecting a range of folders](assets/zoom.gif)
 
 ## Run it
 
@@ -48,7 +48,9 @@ Use the mouse or press `Tab` to move from the list onto the rings. Up and down t
 
 | Action | Terminal | Browser |
 | --- | --- | --- |
-| Select an entry | `↑` `↓` or `k` `j` | `↑` `↓` or `k` `j` |
+| Move | `↑` `↓` or `k` `j` | `↑` `↓` or `k` `j` |
+| Select a range | `v` then move, or `Shift` + `↑` `↓` | `v` then move, or `Shift` + `↑` `↓` |
+| Cancel selection | `Esc` or `v` | `Esc` or `v` |
 | Go up | `Esc` or `←` | `Esc` or `←` |
 | Back / forward | `[` `]` | Browser history |
 | Show more / fewer rings | `+` `-` | `+` `-` |
@@ -62,7 +64,7 @@ Use the mouse or press `Tab` to move from the list onto the rings. Up and down t
 | Show controls | `?` | `?` |
 | Quit | `q` | `Ctrl-C` in the serving terminal |
 
-Direct Kitty and Ghostty sessions draw a pixel-resolution map. In tmux, Mosh and other text terminals, Diskbloom fits colored fractional blocks to each cell. A taller pane gives the map more detail. Press `v` to switch between the split view, list and map. On narrow terminals the list takes priority.
+Direct Kitty and Ghostty sessions draw a pixel-resolution map. In tmux, Mosh and other text terminals, Diskbloom fits colored fractional blocks to each cell. A taller pane gives the map more detail. Press `V` (Shift+v) to switch between the split view, list and map. On narrow terminals the list takes priority.
 
 ## In the browser
 
@@ -70,7 +72,9 @@ Direct Kitty and Ghostty sessions draw a pixel-resolution map. In tmux, Mosh and
 
 The chart and ranked list stay linked. Follow a large slice, search recursively for a name, or tap a breadcrumb to return to an earlier folder. One to six rings are visible at once; you can keep opening folders beyond that.
 
-**Backspace collects.** Selecting a folder replaces any of its selected children. Reopen the same scan folder to pick up your list, including when switching between terminal and browser. Only the paths you collect and their file identities are saved in your private state directory. In review, Backspace removes one selection and `x` clears the list. Neither touches the files.
+**Backspace collects.** To collect several rows, press `v` and move, or start with Shift+↑ or Shift+↓. Move back toward the first row to shrink the range. Backspace adds the highlighted rows together; Esc cancels. In review, Backspace removes the highlighted items and `x` clears the list. Neither touches the files.
+
+Collecting a folder replaces its collected children. The signed change shows how much the total changed, not how much space was freed. Reopen the same scan folder in either interface to pick up your list. Only collected paths and their file identities are saved in your private state directory.
 
 **Delete frees space.** Press `d` or choose Delete. Review the paths and current total, including any changes since the scan. Deleting a folder includes its current contents. Press Enter or choose **Delete in 3s** to confirm. Esc cancels during the countdown.
 

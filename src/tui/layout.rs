@@ -239,10 +239,16 @@ impl Layout {
         let y = usize::from(self.spacious);
         let x = self.pad;
         let end = c.w - x;
-        let start = c.title(x, y, 11, "◎ diskbloom", MINT) + if c.w >= 104 { 5 } else { 2 };
         if c.h >= 14 {
             c.line(x, y + 1, end - x);
         }
+        if let Some((notice, _)) = &app.notice
+            && width(notice) + 13 > end - x
+        {
+            c.title(x, y, end - x, notice, MINT);
+            return;
+        }
+        let start = c.title(x, y, 11, "◎ diskbloom", MINT) + if c.w >= 104 { 5 } else { 2 };
         let room = end - start;
         if app.popup.is_some() && matches!(app.motion.phase, Phase::Done | Phase::Receipt) {
             c.right(end, y, room, &app.motion.receipt, MINT);
@@ -430,9 +436,6 @@ impl Layout {
                 Phase::Review => ("Selected", bytes(motion.amount), "", RED),
                 Phase::Done => ("Deleted", bytes(motion.amount), "", MINT),
                 Phase::Cancel if motion.active() => ("Kept", bytes(motion.amount), "", MINT),
-                Phase::Pick if motion.active() => {
-                    ("Added", format!("+{}", bytes(motion.amount)), "", MINT)
-                }
                 _ => (current.name.as_str(), bytes(current.bytes), up, INK),
             };
             label(c, middle, side, &size, tint, true);
@@ -468,7 +471,10 @@ impl Layout {
         if self.list.is_none()
             && (!app.marks.is_empty()
                 || app.deleting
-                || matches!(app.motion.phase, Phase::Done | Phase::Receipt))
+                || matches!(
+                    app.motion.phase,
+                    Phase::Done | Phase::Receipt | Phase::Pick | Phase::Undo
+                ))
         {
             self.collector(app, c, zones, area);
             return Ok(());
@@ -565,6 +571,10 @@ impl Layout {
                 return;
             }
             let y = self.top + if self.spacious { 2 } else { 1 };
+            if app.anchor.is_some() {
+                c.text(x, y, area.w, "Files stay on disk.", SUB);
+                return;
+            }
             let color = if app.marks.is_empty() { FAINT } else { MINT };
             let next = c.title(x, y, 12, "X Clear list", color);
             zones.key(x, y, next - x, 'X');
@@ -674,6 +684,8 @@ impl Layout {
             1
         };
         let cur = app.cursor();
+        let selection = app.selection();
+        let wave = app.motion.wave();
         let selected = app.selected().map(|e| e.id);
         let family = app.arc.map(|slot| app.chart.get(slot).family);
         let largest = if app.review {
@@ -708,15 +720,32 @@ impl Layout {
                     .map_or(FAINT, |s| app.chart.get(s).color)
             };
             let focused = selected == Some(entry.id) || family == Some(entry.id);
-            if focused || deleting {
-                c.shade(x - 1, y, end - x + 2, BG.mix(color, 0.13));
-                if app.motion.phase == Phase::Pick && app.motion.active() && marked {
-                    let p = app.motion.time() / 0.46;
-                    for col in x - 1..=end {
-                        let t = (col + 1 - x) as f32 / (end + 1 - x) as f32;
-                        let glow = (1.0 - (t - p * 1.35 + 0.15).abs() * 4.0).clamp(0.0, 1.0);
-                        c.shade(col, y, 1, BG.mix(color, 0.13 + glow * 0.19));
-                    }
+            let ranged = selection.as_ref().is_some_and(|range| range.contains(&i));
+            let bg = if ranged {
+                BG.mix(MINT, if focused { 0.38 } else { 0.19 })
+            } else if focused || deleting {
+                BG.mix(color, 0.13)
+            } else {
+                BG
+            };
+            if bg != BG {
+                c.shade(x - 1, y, end - x + 2, bg);
+            }
+            if ranged && focused {
+                c.put(x - 1, y, '▌', MINT);
+            }
+            if matches!(wave.phase, Phase::Pick | Phase::Undo) && app.pulse_ids.contains(&entry.id)
+            {
+                let t = if wave.phase == Phase::Pick {
+                    wave.t
+                } else {
+                    1.0 - wave.t
+                };
+                let head = t * 1.75 - 0.30 - 0.15 * (i - cur.top) as f32 / self.rows as f32;
+                for col in x - 1..=end {
+                    let at = (col + 1 - x) as f32 / (end + 1 - x) as f32;
+                    let light = ease(1.0 - (at - head).abs() / 0.30);
+                    c.shade(col, y, 1, bg.mix(MINT, 0.28 * light));
                 }
             }
             c.put(
@@ -787,7 +816,7 @@ impl Layout {
                     y,
                     name_len,
                     &name,
-                    if color == FAINT { INK } else { color },
+                    if ranged || color == FAINT { INK } else { color },
                 )
             } else {
                 c.text(x + 2, y, name_len, &name, INK)
@@ -987,6 +1016,19 @@ impl Layout {
             c.right(end, y, end - stop, "Deleting…", RED);
             return;
         }
+        if let Some(range) = app.selection() {
+            let count = format!("{} selected", number(range.len() as u64));
+            let stop = c.title(area.x, y, area.w, &count, MINT);
+            let pos = format!(
+                "{} / {}",
+                number((app.cursor().index + 1) as u64),
+                number(app.count() as u64)
+            );
+            if stop + 2 + width(&pos) <= end {
+                c.right(end, y, end - stop, &pos, SUB);
+            }
+            return;
+        }
         let m = &app.motion;
         if matches!(m.phase, Phase::Done | Phase::Receipt) {
             let msg = format!("✓  {}", m.receipt);
@@ -1017,10 +1059,17 @@ impl Layout {
                     .map_or(MINT, |slot| app.chart.get(slot).color);
                 part += entry.bytes as f32 / amount;
                 let end = (part * area.w as f32).round() as usize;
+                let added = p < 1.0 && app.pulse_ids.contains(&entry.id);
+                let base = LINE.mix(color, 0.6);
                 for i in start..end.min(area.w) {
-                    let t = (i as f32 + 0.5) / area.w as f32;
-                    let light = (1.0 - (p * 1.28 - 0.14 - t).abs() * 7.0).clamp(0., 1.);
-                    c.put(area.x + i, y - 1, '━', LINE.mix(color, 0.6).mix(INK, light));
+                    let fg = if added {
+                        let t = (i as f32 + 0.5) / area.w as f32;
+                        let light = (1.0 - (p * 1.30 - 0.15 - t).abs() * 7.0).max(0.0);
+                        base.mix(INK, light)
+                    } else {
+                        base
+                    };
+                    c.put(area.x + i, y - 1, '━', fg);
                 }
                 start = end;
             }
@@ -1050,28 +1099,36 @@ impl Layout {
             }
         };
         let color = if app.marks.is_empty() { SUB } else { MINT };
-        let stop = c.right(end, y, room, &label, color);
+        let delta = collector_delta(app);
+        let change = delta.is_some();
+        let anim = change || (m.phase == Phase::Cancel && m.active());
+        let stop = if change && room < width(&label) + 13 {
+            end
+        } else {
+            c.right(end, y, room, &label, color)
+        };
         let mut start = area.x;
-        let anim = matches!(m.phase, Phase::Cancel | Phase::Pick | Phase::Undo) && m.active();
         if !app.review && !anim && stop >= start + 20 {
             start = c.text(start, y, 9, "Collector", SUB) + 2;
         }
         let caption = match (app.review, stop - start) {
+            (true, 0..=17) if change => "‹",
+            (false, 0..=19) if change => "C",
             (true, 0..=6) => "‹",
             (true, _) => "‹ Back",
             (false, 0..=8) => "C",
             (false, _) => "C Review",
         };
         start = c.title(start, y, stop - start, caption, MINT);
-        if anim && stop > start + 10 {
-            let msg = match m.phase {
-                Phase::Cancel => "Canceled".to_string(),
-                Phase::Undo => format!("−{}", bytes(m.amount)),
-                _ => format!("+{}", bytes(m.amount)),
-            };
+        if anim && stop >= start + 10 {
+            let msg = delta.as_deref().unwrap_or("Canceled");
             let a = if m.phase == Phase::Cancel { 1.0 } else { 1.35 };
-            let alpha = ease(m.time() / 0.16) * ease((a - m.time()) / 0.28);
-            c.center(start, y, stop - start, &msg, BG.mix(INK, alpha), true);
+            let alpha = if m.active() {
+                (0.65 + 0.35 * ease(m.time() / 0.12)) * ease((a - m.time()) / 0.24)
+            } else {
+                1.0
+            };
+            c.center(start, y, stop - start, msg, BG.mix(INK, alpha), true);
         } else if app.count() > self.rows && stop > start + 11 {
             let indicator = format!(
                 "{} / {}",
@@ -1089,6 +1146,12 @@ impl Layout {
         if c.h >= 14 {
             c.line(self.pad, self.footer - 1, c.w - self.pad * 2);
         }
+        let select = if c.w >= 72 {
+            "Select · Shift+↑↓"
+        } else {
+            "Select"
+        };
+        let backspace = if c.w < 28 { "⌫" } else { "Backspace" };
         let actions: &[(&str, &str, KeyCode)] = match &app.popup {
             Some(Popup::Preparing { .. } | Popup::Delete { .. }) => unreachable!(),
             Some(Popup::Help | Popup::Report(_)) => &[
@@ -1113,20 +1176,33 @@ impl Layout {
                 ("↑", "Previous", Up),
                 ("↓", "Next", Down),
             ],
+            None if app.anchor.is_some() => &[
+                (
+                    if c.w >= 30 { "Backspace" } else { "⌫" },
+                    if app.review { "Remove" } else { "Collect" },
+                    Backspace,
+                ),
+                ("Esc", "Cancel", Esc),
+                ("↑", "Up", Up),
+                ("↓", "Down", Down),
+            ],
             None if app.review => &[
-                ("Backspace", "Remove", Backspace),
+                ("v", select, Char('v')),
+                (backspace, "Remove", Backspace),
                 ("Esc", "Back", Esc),
                 ("↵", "Open", Enter),
                 ("Y", "Copy paths", Char('Y')),
             ],
             None if c.w < 55 => &[
-                ("Backspace", "Collect", Backspace),
+                ("v", select, Char('v')),
+                (backspace, "Collect", Backspace),
                 ("C", "Review", Char('c')),
                 ("?", "Help", Char('?')),
                 ("q", "Quit", Char('q')),
             ],
             None if app.arc.is_some() => &[
                 ("↵", "Open", Enter),
+                ("v", select, Char('v')),
                 ("←", "Inner", Left),
                 ("→", "Outer", Right),
                 ("Backspace", "Collect", Backspace),
@@ -1138,13 +1214,14 @@ impl Layout {
             ],
             None => &[
                 ("↵", "Open", Enter),
-                ("Esc", "Up", Esc),
-                ("/", "Find", Char('/')),
+                ("v", select, Char('v')),
                 ("Backspace", "Collect", Backspace),
+                ("V", "View", Char('V')),
+                ("/", "Find", Char('/')),
                 ("C", "Review", Char('c')),
+                ("Esc", "Up", Esc),
                 ("s", "Sort", Char('s')),
                 ("R", "Refresh", Char('R')),
-                ("v", "View", Char('v')),
                 ("?", "Help", Char('?')),
                 ("q", "Quit", Char('q')),
             ],
@@ -1159,7 +1236,7 @@ impl Layout {
             1
         };
         for &(key, title, action) in actions {
-            if app.deleting && action == Backspace {
+            if app.deleting && matches!(action, Backspace | Char('v')) {
                 continue;
             }
             let len = width(key) + width(title) + 1;
@@ -1244,15 +1321,19 @@ impl Layout {
                 if entry.errors > 0 {
                     lines.push(("Skipped", number(entry.errors)));
                 }
-                lines.push((
-                    "Collector",
-                    if app.marks.iter().any(|e| e.id == entry.id) {
-                        "Collected"
-                    } else {
-                        "Not collected"
-                    }
-                    .into(),
-                ));
+                let status = if app.marks.iter().any(|e| e.id == entry.id) {
+                    "Collected"
+                } else {
+                    "Not collected"
+                };
+                let label = if app.pulse_ids.contains(&entry.id)
+                    && let Some(delta) = collector_delta(app)
+                {
+                    format!("{status} · {delta}")
+                } else {
+                    status.to_owned()
+                };
+                lines.push(("Collector", label));
                 if entry.dir {
                     "Folder details"
                 } else {
@@ -1321,6 +1402,15 @@ fn trail(base: &Entry, entry: &Entry) -> String {
         .unwrap_or(&entry.name)
         .trim_start_matches('/');
     format!("{} / {}", base.name, path.replace('/', " / "))
+}
+
+fn collector_delta(app: &App) -> Option<String> {
+    let sign = match app.motion.phase {
+        Phase::Pick => '+',
+        Phase::Undo => '−',
+        _ => return None,
+    };
+    Some(format!("{sign}{}", bytes(app.motion.amount)))
 }
 
 fn collected(app: &App) -> u64 {
@@ -1403,6 +1493,10 @@ fn timestamp(seconds: u64) -> String {
 }
 
 const HELP: &[(&str, &str)] = &[
+    (
+        "v  or  Shift+↑↓",
+        "Select a range · ↑ ↓ or k j extend · v or Esc cancels",
+    ),
     ("Backspace", "Collect · remove from the list in review"),
     ("C", "Review the saved collector · Esc returns to browsing"),
     ("X  in review", "Clear list only · files stay on disk"),
@@ -1421,14 +1515,15 @@ const HELP: &[(&str, &str)] = &[
         "Parent folder · click the chart center to go up",
     ),
     ("[  ]  ~", "Back · forward · scan root"),
-    ("PgUp PgDn  g G", "Page up / down · first / last item"),
+    ("PgUp PgDn", "Page up / down"),
+    ("Home End  g G", "First / last item"),
     ("Tab", "Switch between list and rings"),
     (
         "← →  on rings",
         "Step inward / outward · Enter opens any arc",
     ),
     ("+  −", "Show more / fewer rings (1–6)"),
-    ("v", "Split · list · chart"),
+    ("V", "Split · list · chart"),
     ("/", "Find names in this subtree · Enter keeps the results"),
     ("Esc", "Go up · clear search or close a panel first"),
     ("R", "Refresh index · load a completed update"),

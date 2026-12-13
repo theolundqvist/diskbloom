@@ -41,6 +41,7 @@ Usage: diskbloom [--fresh] [DIRECTORY]
   -h, --help      Show this help
   -V, --version   Show the version
 
+Select a range with v then move, or Shift+Up/Down. Esc cancels selection.
 Backspace collects, C reviews, X clears the list in review. D opens permanent
 deletion for the collector. Review paths and press Enter to confirm; Esc
 cancels the three-second countdown. After zero, cleanup finishes in the

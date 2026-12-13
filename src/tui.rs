@@ -31,6 +31,7 @@ use paint::Canvas;
 
 const SORTS: [&str; 4] = ["size", "name", "modified", "files"];
 const REFRESH: Duration = Duration::from_millis(180);
+const MAX_MARKS: usize = 500;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -96,6 +97,8 @@ struct App<'a> {
     pending_ack: Option<String>,
     review: bool,
     review_cursor: Cursor,
+    anchor: Option<usize>,
+    pulse_ids: Vec<u32>,
     popup: Option<Popup>,
     scroll: usize,
     notice: Option<(String, Instant)>,
@@ -137,6 +140,8 @@ impl<'a> App<'a> {
             pending_ack: None,
             review: false,
             review_cursor: Cursor::default(),
+            anchor: None,
+            pulse_ids: Vec::new(),
             popup: None,
             scroll: 0,
             notice: None,
@@ -188,6 +193,46 @@ impl<'a> App<'a> {
         }
     }
 
+    fn selection(&self) -> Option<std::ops::Range<usize>> {
+        let anchor = self.anchor?;
+        let cursor = self.cursor().index;
+        Some(anchor.min(cursor)..anchor.max(cursor) + 1)
+    }
+
+    fn start_selection(&mut self) -> bool {
+        if self.deleting {
+            return false;
+        }
+        if self.anchor.is_some() {
+            return true;
+        }
+        if self.hover == Some(Hit::Up) {
+            self.notify("Select a list row");
+            return false;
+        }
+        if let Some(slot) = self.arc {
+            let id = self.chart.get(slot).id;
+            let Some(i) = self.view.items.iter().position(|e| e.id == id) else {
+                self.notify("Tab to list · select a row");
+                return false;
+            };
+            self.here.cursor.index = self.here.query.offset + i;
+            self.arc = None;
+        }
+        if !self.review && self.mode == Mode::Chart {
+            self.mode = Mode::Split;
+        }
+        let index = self.cursor().index;
+        if self.row(index).is_none() {
+            return false;
+        }
+        self.anchor = Some(index);
+        if matches!(self.motion.phase, Phase::Pick | Phase::Undo) {
+            self.motion.phase = Phase::Still;
+        }
+        true
+    }
+
     fn selected(&self) -> Option<&Entry> {
         if let Some(Popup::Info(entry)) = &self.popup {
             Some(entry)
@@ -208,6 +253,7 @@ impl<'a> App<'a> {
         let arc = self.arc.map(|s| self.chart.get(s).id);
         let q = &self.here.query;
         let scanning = self.view.scanning;
+        let scanned = self.view.scanned;
         let rebuild = scanning || self.view.current.id != q.id || self.chart.depth() != q.depth;
         self.view = self
             .scan
@@ -215,7 +261,13 @@ impl<'a> App<'a> {
             .ok_or_else(|| io::Error::other("unknown directory"))?;
         if rebuild {
             self.chart.update(&self.view, q.depth);
+            if matches!(self.motion.phase, Phase::Pick | Phase::Undo) {
+                self.chart.highlight(&self.pulse_ids);
+            }
             self.arc = arc.and_then(|id| self.chart.find(id));
+        }
+        if scanning && scanned != self.view.scanned && self.anchor.take().is_some() {
+            self.notify("Scan changed · select again");
         }
         self.track(track);
         if scanning && !self.view.scanning {
@@ -279,6 +331,10 @@ impl<'a> App<'a> {
         self.back.clear();
         self.future.clear();
         self.hover = None;
+        self.anchor = None;
+        if matches!(self.motion.phase, Phase::Pick | Phase::Undo) {
+            self.motion.phase = Phase::Still;
+        }
         self.chart.update(&self.view, self.here.query.depth);
         if self.arc.is_some() {
             self.arc = focus.and_then(|id| self.chart.find(id));
@@ -340,6 +396,7 @@ impl<'a> App<'a> {
     }
 
     fn reset_filter(&mut self) -> io::Result<()> {
+        self.anchor = None;
         self.here.query.offset = 0;
         self.here.cursor = Cursor::default();
         self.arc = None;
@@ -347,6 +404,7 @@ impl<'a> App<'a> {
     }
 
     fn close_layers(&mut self) {
+        self.anchor = None;
         self.review = false;
         self.popup = None;
         self.editing = None;
@@ -458,70 +516,126 @@ impl<'a> App<'a> {
         }
     }
 
-    fn save_marks(&mut self, ids: Option<Vec<u32>>) -> bool {
+    fn save_marks(&mut self, ids: Option<Vec<u32>>, phase: Phase) -> bool {
         let result = match ids {
             Some(ids) => self.scan.save_visible(ids),
             None => self.scan.save(Vec::new()),
         };
-        match result {
-            Ok(marks) => {
-                self.marks = marks;
-                true
-            }
+        let marks = match result {
+            Ok(marks) => marks,
             Err(error) => {
                 self.notify(format!("Collector not saved: {error}"));
-                false
+                return false;
+            }
+        };
+        let (from, to) = if phase == Phase::Pick {
+            (&self.marks, &marks)
+        } else {
+            (&marks, &self.marks)
+        };
+        self.pulse_ids.clear();
+        let mut amount = 0u64;
+        for entry in to {
+            if !from.iter().any(|e| e.id == entry.id) {
+                self.pulse_ids.push(entry.id);
+                amount = amount.saturating_add(entry.bytes);
             }
         }
+        if phase == Phase::Pick && to.len() < from.len() + self.pulse_ids.len() {
+            for old in from {
+                if !to.iter().any(|e| e.id == old.id) {
+                    amount = amount.saturating_sub(old.bytes);
+                }
+            }
+        }
+        self.marks = marks;
+        if self.pulse_ids.is_empty() {
+            self.motion.phase = Phase::Still;
+            self.notify("Already included");
+        } else {
+            self.chart.highlight(&self.pulse_ids);
+            self.motion.play(phase, amount);
+        }
+        true
     }
 
     fn collect(&mut self, toggle: bool) -> io::Result<()> {
         if self.deleting {
             return Ok(());
         }
+        let range = self.selection();
+        self.anchor = None;
         if !self.marks_loaded {
             self.restore_marks();
             if !self.marks_loaded || self.review {
                 return Ok(());
             }
         }
-        let Some(id) = self.selected().map(|e| e.id) else {
+        if range.as_ref().is_some_and(|r| r.len() > MAX_MARKS) {
+            self.notify("Select at most 500 rows");
             return Ok(());
-        };
-        if let Some(pos) = self.marks.iter().position(|e| e.id == id) {
-            if !toggle && !self.review {
-                return Ok(());
-            }
-            let mut ids = self.mark_ids();
-            ids.remove(pos);
-            let amount = self.marks[pos].bytes;
-            if self.save_marks(Some(ids)) {
-                self.chart.highlight(&[id]);
-                self.motion.play(Phase::Undo, amount);
-            }
-        } else {
-            let before: u64 = self.marks.iter().map(|e| e.bytes).sum();
-            let mut ids = self.mark_ids();
-            ids.push(id);
-            if ids.len() > 500 {
-                let marks = self.scan.collect(ids)?;
-                if marks.len() > 500 {
-                    self.notify("Collector full");
-                    return Ok(());
-                }
-                ids = marks.iter().map(|e| e.id).collect();
-            }
-            if !self.save_marks(Some(ids)) {
-                return Ok(());
-            }
-            if self.marks.iter().any(|e| e.id == id) {
-                let after: u64 = self.marks.iter().map(|e| e.bytes).sum();
-                self.chart.highlight(&[id]);
-                self.motion.play(Phase::Pick, after.saturating_sub(before));
-            } else {
-                self.notify("Already included");
-            }
         }
+        let mut ids = self.mark_ids();
+        let can_overlap = if let Some(range) = range {
+            if self.review {
+                ids.drain(range);
+                self.save_marks(Some(ids), Phase::Undo);
+                return Ok(());
+            }
+            let offset = self.here.query.offset;
+            let page;
+            let rows = if range.start >= offset && range.end <= offset + self.view.items.len() {
+                &self.view.items[range.start - offset..range.end - offset]
+            } else {
+                let query = Query {
+                    offset: range.start,
+                    limit: range.len(),
+                    depth: 0,
+                    ..self.here.query.clone()
+                };
+                page = self.scan.view(&query)?;
+                let Some(page) = page
+                    .as_ref()
+                    .filter(|v| v.items.len() == range.len() && v.scanned == self.view.scanned)
+                else {
+                    self.notify("Scan changed · select again");
+                    return Ok(());
+                };
+                &page.items[..]
+            };
+            ids.extend(rows.iter().map(|e| e.id));
+            !self.marks.is_empty() || !self.here.query.search.is_empty()
+        } else {
+            let Some(id) = self.selected().map(|e| e.id) else {
+                return Ok(());
+            };
+            if let Some(pos) = ids.iter().position(|&old| old == id) {
+                if toggle || self.review {
+                    ids.remove(pos);
+                    self.save_marks(Some(ids), Phase::Undo);
+                }
+                return Ok(());
+            }
+            ids.push(id);
+            false
+        };
+        if can_overlap || ids.len() > MAX_MARKS {
+            let marks = self.scan.collect(ids)?;
+            if marks.len() > MAX_MARKS {
+                self.notify("Collector full · 500 paths max");
+                return Ok(());
+            }
+            if marks
+                .iter()
+                .map(|e| e.id)
+                .eq(self.marks.iter().map(|e| e.id))
+            {
+                self.notify("Already included");
+                return Ok(());
+            }
+            ids = marks.iter().map(|e| e.id).collect();
+        }
+        self.save_marks(Some(ids), Phase::Pick);
         Ok(())
     }
 
@@ -789,6 +903,7 @@ impl<'a> App<'a> {
         if key.kind == KeyEventKind::Release
             || (key.kind == KeyEventKind::Repeat
                 && (self.reviewing_delete()
+                    || (self.editing.is_none() && matches!(key.code, Char('v' | 'V')))
                     || matches!(
                         key.code,
                         Backspace | Char('d' | 'D' | 'x' | 'X' | 'c' | 'C')
@@ -808,7 +923,19 @@ impl<'a> App<'a> {
         {
             self.history(key.code == Right)?;
         } else if (key.modifiers - KeyModifiers::SHIFT).is_empty() {
-            self.command(key.code)?;
+            if key.modifiers == KeyModifiers::SHIFT
+                && matches!(key.code, Up | Down)
+                && self.popup.is_none()
+                && !self.deleting
+            {
+                if self.start_selection() {
+                    self.move_by(if key.code == Up { -1 } else { 1 });
+                }
+            } else if key.code == Char('v') && key.modifiers == KeyModifiers::SHIFT {
+                self.command(Char('V'))?;
+            } else {
+                self.command(key.code)?;
+            }
         }
         self.hover = None;
         Ok(())
@@ -847,6 +974,24 @@ impl<'a> App<'a> {
                 _ => {}
             }
             return Ok(());
+        }
+        if self.anchor.is_some() {
+            match key {
+                Esc | Char('v') => {
+                    self.anchor = None;
+                    return Ok(());
+                }
+                Char('d' | 'D' | 'x' | 'X' | ' ') => return Ok(()),
+                Backspace
+                | Up
+                | Down
+                | PageUp
+                | PageDown
+                | Home
+                | End
+                | Char('g' | 'G' | 'j' | 'k') => {}
+                _ => self.anchor = None,
+            }
         }
         match key {
             Char('q') => self.quit = true,
@@ -895,14 +1040,16 @@ impl<'a> App<'a> {
                 self.arc = None;
                 self.review = !self.review;
             }
+            Char('v') => {
+                self.start_selection();
+            }
             Char('d' | 'D') => self.begin_delete(),
             Enter => self.open()?,
             Left | Esc | Char('h') if self.review => self.review = false,
             Char('x' | 'X')
                 if self.review && !self.deleting && self.marks_loaded && !self.marks.is_empty() =>
             {
-                if self.save_marks(None) {
-                    self.motion.phase = Phase::Still;
+                if self.save_marks(None, Phase::Undo) {
                     self.notify("List cleared · files stay on disk");
                 }
             }
@@ -962,7 +1109,7 @@ impl<'a> App<'a> {
                     self.load(None)?;
                 }
             }
-            Char('v') => {
+            Char('V') => {
                 self.arc = None;
                 self.mode = match self.mode {
                     Mode::Split if self.wide => Mode::List,
@@ -991,6 +1138,15 @@ impl<'a> App<'a> {
                 _ => return Ok(false),
             }
             return Ok(true);
+        }
+        if self.anchor.is_some() {
+            match mouse.kind {
+                Moved | Drag(_) if !matches!(hit, Some(Hit::Seek(_))) => return Ok(false),
+                Down(_) if !matches!(hit, Some(Hit::Key(_) | Hit::Seek(_))) => {
+                    self.anchor = None;
+                }
+                _ => {}
+            }
         }
         if matches!(mouse.kind, Up(_)) || (mouse.kind == Moved && self.hover == hit) {
             return Ok(false);
@@ -1141,10 +1297,11 @@ pub fn run(scan: &mut Session) -> io::Result<()> {
                 dirty |= app.deadline().is_some();
             } else if app.deleting && app.poll_cleanup()? {
                 dirty = true;
-            } else if app.view.scanning {
+            } else if app.view.scanning && app.anchor.is_none() {
                 app.refresh()?;
                 dirty = true;
-            } else if app.motion.phase != Phase::Done
+            } else if app.anchor.is_none()
+                && app.motion.phase != Phase::Done
                 && matches!(app.state, State::Refreshing | State::Updated)
             {
                 dirty |= app.update(false)?;
@@ -1152,7 +1309,11 @@ pub fn run(scan: &mut Session) -> io::Result<()> {
             refresh = Instant::now() + REFRESH;
         }
         let drawing = app.motion.active();
-        if !drawing && matches!(app.motion.phase, Phase::Pick | Phase::Undo | Phase::Cancel) {
+        if !drawing
+            && (app.motion.phase == Phase::Cancel
+                || (matches!(app.motion.phase, Phase::Pick | Phase::Undo)
+                    && app.motion.time() >= 1.35))
+        {
             app.motion.phase = Phase::Still;
             dirty = true;
         }

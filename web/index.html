@@ -18,11 +18,8 @@
     <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
     <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
     <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 20V4m-6 6 6-6 6 6"/></symbol>
-    <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 10v9a1.5 1.5 0 0 0 1.5 1.5H10v-6h4v6h4.5A1.5 1.5 0 0 0 20 19v-9M2 11l9-8a1.5 1.5 0 0 1 2 0l9 8"/></symbol>
-    <symbol id="i-rings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="5.6"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-folder" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" opacity=".7" d="M1.5 6A2.5 2.5 0 0 1 4 3.5h5a2 2 0 0 1 1.4.6L12 5.7h8A2.5 2.5 0 0 1 22.5 8v9H1.5Z"/><path fill="currentColor" stroke="none" d="M1.5 10.1A2.1 2.1 0 0 1 3.6 8h16.8a2.1 2.1 0 0 1 2.1 2.1v7.8a2.6 2.6 0 0 1-2.6 2.6H4.1a2.6 2.6 0 0 1-2.6-2.6Z"/></symbol>
     <symbol id="i-file" viewBox="0 0 24 24"><path fill="currentColor" fill-opacity=".14" d="M5 4.8A1.8 1.8 0 0 1 6.8 3H14l5 5v11.2a1.8 1.8 0 0 1-1.8 1.8H6.8A1.8 1.8 0 0 1 5 19.2Z"/><path d="M14 3v5h5M8.8 12.2h6.4m-6.4 3.6h4"/></symbol>
-    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 6.6V12l3.5 2"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12.5" height="13" rx="2.5"/><path d="M15 5V4.5A1.5 1.5 0 0 0 13.5 3h-8A2.5 2.5 0 0 0 3 5.5v8A1.5 1.5 0 0 0 4.5 15H5"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m4.5 12 5 5 10-10"/></symbol>
@@ -34,26 +31,14 @@
   </svg>
 
   <header class="topbar">
-    <div class="brand">
-      <svg viewBox="0 0 36 36" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="5">
-        <g transform="rotate(-90 18 18)">
-          <circle cx="18" cy="18" r="8" stroke-dasharray="24 2 22 3"/>
-          <circle cx="18" cy="18" r="14.6" stroke-dasharray="24 2.2 16.8 15 14 20"/>
-        </g>
-      </svg>diskbloom
-    </div>
+    <div class="brand">◎ diskbloom</div>
     <button class="disk" id="disk" title="Disk and scan details">
-      <span class="disk-name"><svg class="icon"><use href="#i-drive"/></svg>Local disk</span>
-      <span class="used"><strong id="used">—</strong> used</span>
+      <span class="disk-name">Local disk</span>
+      <span><span id="used">—</span> used</span>
       <span id="capacity-bar" aria-hidden="true"></span>
-      <span class="free"><strong id="free">—</strong> free</span>
+      <span class="free"><span id="free">—</span> free<span class="volume"> / <span id="capacity">—</span></span></span>
     </button>
-    <div class="search-box" role="search">
-      <svg class="icon"><use href="#i-find"/></svg>
-      <input id="search" type="search" placeholder="Search files &amp; folders" aria-label="Search files and folders in this folder" maxlength="512" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search">
-      <kbd>/</kbd>
-      <button id="clear-search" class="icon-button" aria-label="Clear search" title="Clear search (Esc)"><svg class="icon"><use href="#i-close"/></svg></button>
-    </div>
+    <button id="status" title="Scan details"><span id="indicator" class="spinner"></span><span id="progress">Connecting…</span><span id="warnings" hidden></span></button>
     <button class="icon-button" id="help" title="How to use Diskbloom (?)" aria-label="Help and shortcuts"><svg class="icon"><use href="#i-help"/></svg></button>
   </header>
   <div id="connection" role="alert" hidden><svg class="icon"><use href="#i-alert"/></svg><span id="problem"></span><button id="retry">Retry</button></div>
@@ -68,7 +53,7 @@
         </nav>
         <nav id="breadcrumbs" aria-label="Current folder"></nav>
         <label class="picker" title="Number of rings on the map">
-          <svg class="icon"><use href="#i-rings"/></svg><span id="ring-label">4 rings</span><svg class="icon caret"><use href="#i-down"/></svg>
+          <span id="ring-label">4 rings</span><svg class="icon caret"><use href="#i-down"/></svg>
           <select id="depth" aria-label="Map depth">
             <option value="1">1 ring</option><option value="2">2 rings</option><option value="3">3 rings</option>
             <option value="4" selected>4 rings</option><option value="5">5 rings</option><option value="6">6 rings</option>
@@ -79,7 +64,7 @@
         <canvas id="chart" role="img" aria-label="Storage by folder and file, largest first clockwise. Use the contents list for keyboard navigation."></canvas>
         <button id="hub" hidden>
           <span id="hub-name" class="truncate"></span><strong id="hub-size"></strong>
-          <span id="hub-up"><svg class="icon"><use href="#i-up"/></svg><span>Go up</span></span>
+          <span id="hub-up"><span>↑ Up</span></span>
         </button>
         <div id="hover" aria-hidden="true" hidden>
           <strong id="hover-name" class="truncate"></strong>
@@ -93,7 +78,7 @@
     <section class="panel" aria-label="Folder explorer">
       <div class="inspector" id="inspector" hidden>
         <div class="detail-heading">
-          <button id="inspect" title="View details (I)"><svg class="icon"><use href="#i-folder"/></svg><span id="detail-name" class="truncate"></span><svg class="icon info"><use href="#i-info"/></svg></button>
+          <button id="inspect" title="View details (I)"><span id="detail-name" class="truncate"></span><svg class="icon info"><use href="#i-info"/></svg></button>
           <button id="copy" class="icon-button" title="Copy path" aria-label="Copy path"><svg class="icon"><use href="#i-copy"/></svg></button>
           <button id="collect" class="action collect"><svg class="icon"><use href="#i-plus"/></svg><span>Collect</span></button>
         </div>
@@ -101,9 +86,9 @@
         <div id="metadata"></div>
       </div>
       <div class="list-heading">
-        <h1 class="truncate" id="heading">Contents</h1><span class="count" id="count"></span>
+        <h1 class="truncate" id="heading">Contents</h1>
         <div class="sorting">
-          <label class="picker" title="Sort by"><span id="sort-label">Size</span><svg class="icon caret"><use href="#i-down"/></svg>
+          <label class="picker" title="Sort by"><span id="sort-label">Size</span>
             <select id="sort" aria-label="Sort by"><option value="size">Size</option><option value="name">Name</option><option value="files">Files</option><option value="modified">Modified</option></select>
           </label>
           <button class="icon-button" id="reverse" aria-label="Reverse sort order" title="Reverse sort order"><svg class="icon"><use href="#i-up"/></svg></button>
@@ -118,9 +103,11 @@
       </div>
       <div id="shelf">
         <div id="cleanup" role="status" hidden><span class="spinner" aria-hidden="true"></span><span id="cleanup-status"></span></div>
+        <button id="range-status" aria-live="polite" aria-keyshortcuts="Backspace" hidden></button>
         <button id="review" title="Review collector (C)" aria-keyshortcuts="C" disabled>
-          <svg class="icon"><use href="#i-tray"/></svg><strong>Collector</strong><span id="collected-count" class="count" hidden></span>
-          <span id="collected-size">Loading…</span><span class="review-label"><kbd>C</kbd> Review</span>
+          <strong>Collector</strong><span class="review-label"><kbd>C</kbd> Review</span>
+          <span id="collected-delta" aria-live="polite" hidden></span>
+          <span id="collected-count" hidden></span><span id="collected-size">Loading…</span>
         </button>
         <button id="delete" class="action danger" aria-keyshortcuts="D" hidden disabled><kbd>D</kbd> Delete</button>
       </div>
@@ -128,11 +115,15 @@
   </main>
 
   <footer>
-    <button id="status" title="Scan details"><span id="indicator" class="spinner"></span><span id="progress">Connecting…</span><span id="warnings" hidden></span></button>
     <button class="shortcuts" id="shortcuts" aria-label="Keyboard shortcuts">
-      <span><kbd>↑</kbd><kbd>↓</kbd> Select</span><span><kbd>↵</kbd> Open</span><span><kbd>Esc</kbd> Up</span>
-      <span><kbd>Backspace</kbd> Collect</span><span><kbd>C</kbd> Review</span><span><kbd>?</kbd> Help</span>
+      <span><kbd>↑↓</kbd> Move</span><span><kbd>↵</kbd> Open</span><span><kbd>Esc</kbd> Up</span>
+      <span><kbd>v</kbd> Select</span><span><kbd>Backspace</kbd> Collect</span><span><kbd>C</kbd> Review</span><span><kbd>?</kbd> Help</span>
     </button>
+    <div class="search-box" role="search">
+      <kbd>/</kbd>
+      <input id="search" type="search" placeholder="Find in folder" aria-label="Search files and folders in this folder" maxlength="512" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search">
+      <button id="clear-search" class="icon-button" aria-label="Clear search" title="Clear search (Esc)"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
   </footer>
 
   <template id="row">
@@ -157,9 +148,9 @@
 
   <dialog id="collection" aria-labelledby="collector-title">
     <div class="dialog-head"><svg class="icon"><use href="#i-tray"/></svg><h2 id="collector-title">Collector</h2><button class="icon-button close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button></div>
-    <p id="summary"></p>
+    <p id="summary" aria-live="polite"></p>
     <div class="dialog-body" id="collected"></div>
-    <p class="note"><kbd>Backspace</kbd> Remove · Clearing the list leaves files on disk.</p>
+    <p class="note"><kbd>v</kbd> Select · <kbd>Backspace</kbd> Remove · Files stay on disk.</p>
     <p class="note" id="delete-hint" hidden>To change the collector or delete files, open the full URL printed by Diskbloom.</p>
     <div class="dialog-actions">
       <button class="action" id="clear" aria-keyshortcuts="X"><kbd>X</kbd> Clear list</button>
@@ -200,7 +191,9 @@
       <p>The inner ring shows this folder’s contents by size. Each outer ring goes one level deeper. Gaps can be files ending a branch, small entries or space allocated to the folder itself.</p>
       <p>Hover to inspect. Click a folder to zoom in, or the center to go up. Right-click a segment or row for details. Shift-click to collect it for review.</p>
       <dl class="keys">
-        <dt>Select an item</dt><dd><kbd>↑</kbd> <kbd>↓</kbd> or <kbd>K</kbd> <kbd>J</kbd></dd>
+        <dt>Move</dt><dd><kbd>↑</kbd> <kbd>↓</kbd> or <kbd>k</kbd> <kbd>j</kbd></dd>
+        <dt>Select a range</dt><dd><kbd>v</kbd> then move, or <kbd>Shift</kbd> + <kbd>↑</kbd> <kbd>↓</kbd></dd>
+        <dt>Cancel selection</dt><dd><kbd>Esc</kbd> or <kbd>v</kbd></dd>
         <dt>Open</dt><dd><kbd>Enter</kbd> or <kbd>→</kbd></dd>
         <dt>Parent folder</dt><dd><kbd>Esc</kbd> or <kbd>←</kbd></dd>
         <dt>First / last on page</dt><dd><kbd>Home</kbd> <kbd>End</kbd></dd>
