@@ -1,0 +1,806 @@
+mod chart;
+mod layout;
+mod paint;
+
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use crossterm::{
+    cursor::{Hide, Show},
+    event::{
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
+    },
+    execute,
+    terminal::{self, DisableLineWrap, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen},
+};
+
+use crate::model::{Entry, Query, View};
+use crate::scan::Scan;
+use chart::{Chart, Slot};
+use layout::{Layout, Zones};
+use paint::Canvas;
+
+const SORTS: [&str; 4] = ["size", "name", "modified", "files"];
+const REFRESH: Duration = Duration::from_millis(180);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Split,
+    List,
+    Chart,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    Row(usize),
+    Mark(usize),
+    Arc(Slot),
+    Up,
+    Go(u32),
+    Key(KeyCode),
+    Seek(usize),
+}
+
+enum Popup {
+    Help,
+    Info(Entry),
+}
+
+#[derive(Default, Clone, Copy)]
+struct Cursor {
+    index: usize,
+    top: usize,
+}
+
+impl Cursor {
+    fn fit(&mut self, count: usize, page: usize) {
+        self.index = self.index.min(count.saturating_sub(1));
+        self.top = self.top.min(count.saturating_sub(page)).min(self.index);
+        self.top = self.top.max((self.index + 1).saturating_sub(page));
+    }
+}
+
+#[derive(Default)]
+struct Place {
+    query: Query,
+    cursor: Cursor,
+}
+
+struct App<'a> {
+    scan: &'a Scan,
+    view: View,
+    here: Place,
+    back: Vec<Place>,
+    future: Vec<Place>,
+    chart: Chart,
+    arc: Option<Slot>,
+    hover: Option<Hit>,
+    mode: Mode,
+    editing: Option<usize>,
+    marks: Vec<Entry>,
+    review: bool,
+    review_cursor: Cursor,
+    popup: Option<Popup>,
+    scroll: usize,
+    notice: Option<(String, Instant)>,
+    page: usize,
+    wide: bool,
+    pixels: bool,
+    quit: bool,
+}
+
+impl<'a> App<'a> {
+    fn new(scan: &'a Scan) -> io::Result<Self> {
+        let here = Place::default();
+        let view = scan
+            .view(&here.query)
+            .ok_or_else(|| io::Error::other("Missing scan root"))?;
+        let mut chart = Chart::default();
+        chart.update(&view, here.query.depth);
+        Ok(Self {
+            scan,
+            view,
+            here,
+            back: Vec::new(),
+            future: Vec::new(),
+            chart,
+            arc: None,
+            hover: None,
+            mode: Mode::Split,
+            editing: None,
+            marks: Vec::new(),
+            review: false,
+            review_cursor: Cursor::default(),
+            popup: None,
+            scroll: 0,
+            notice: None,
+            page: 1,
+            wide: true,
+            pixels: supports_graphics(),
+            quit: false,
+        })
+    }
+
+    fn notify(&mut self, msg: impl Into<String>) {
+        self.notice = Some((msg.into(), Instant::now() + Duration::from_secs(2)));
+    }
+
+    fn cursor(&self) -> Cursor {
+        if self.review {
+            self.review_cursor
+        } else {
+            self.here.cursor
+        }
+    }
+
+    fn cursor_mut(&mut self) -> &mut Cursor {
+        if self.review {
+            &mut self.review_cursor
+        } else {
+            &mut self.here.cursor
+        }
+    }
+
+    fn count(&self) -> usize {
+        if self.review {
+            self.marks.len()
+        } else {
+            self.view.total
+        }
+    }
+
+    fn row(&self, index: usize) -> Option<&Entry> {
+        if self.review {
+            self.marks.get(index)
+        } else {
+            self.view
+                .items
+                .get(index.checked_sub(self.here.query.offset)?)
+        }
+    }
+
+    fn selected(&self) -> Option<&Entry> {
+        if let Some(Popup::Info(entry)) = &self.popup {
+            Some(entry)
+        } else if let Some(slot) = self.arc {
+            Some(self.chart.entry(&self.view, slot))
+        } else if self.hover == Some(Hit::Up) {
+            Some(&self.view.current)
+        } else {
+            self.row(self.cursor().index)
+        }
+    }
+
+    fn visible_arc(&self) -> Option<Slot> {
+        self.arc.or_else(|| self.chart.find(self.selected()?.id))
+    }
+
+    fn load(&mut self, track: Option<u32>) {
+        let arc = self.arc.map(|s| self.chart.get(s).id);
+        let q = &self.here.query;
+        let rebuild =
+            self.view.scanning || self.view.current.id != q.id || self.chart.depth() != q.depth;
+        self.view = self
+            .scan
+            .view(q)
+            .expect("navigation only uses scanned entries");
+        if let Some(index) = track.and_then(|id| self.view.items.iter().position(|e| e.id == id)) {
+            self.here.cursor.index = q.offset + index;
+        }
+        if rebuild {
+            self.chart.update(&self.view, q.depth);
+            self.arc = arc.and_then(|id| self.chart.find(id));
+        }
+        self.hover = None;
+    }
+
+    fn refresh(&mut self) {
+        let cur = self.here.cursor;
+        let track = (cur.index != 0 || self.hover.is_some())
+            .then(|| {
+                self.view
+                    .items
+                    .get(cur.index.checked_sub(self.here.query.offset)?)
+                    .map(|e| e.id)
+            })
+            .flatten();
+        self.load(track);
+        if !self.marks.is_empty() {
+            self.marks = self.scan.collect(&self.mark_ids());
+        }
+        if let Some(Popup::Info(entry)) = &mut self.popup
+            && let Some(live) = self.scan.collect(&[entry.id]).pop()
+        {
+            *entry = live;
+        }
+    }
+
+    fn fit(&mut self, page: usize) {
+        self.page = page.max(1);
+        if self.review {
+            self.review_cursor.fit(self.marks.len(), self.page);
+            return;
+        }
+        self.here.cursor.fit(self.view.total, self.page);
+        let top = self.here.cursor.top;
+        let end = (top + self.page).min(self.view.total);
+        let q = &mut self.here.query;
+        if top < q.offset || end > q.offset + self.view.items.len() {
+            q.limit = 150.max(self.page + 80);
+            q.offset = top.saturating_sub(40);
+            self.load(None);
+        }
+    }
+
+    fn reset_filter(&mut self) {
+        self.here.query.offset = 0;
+        self.here.cursor = Cursor::default();
+        self.arc = None;
+        self.load(None);
+    }
+
+    fn close_layers(&mut self) {
+        self.review = false;
+        self.popup = None;
+        self.editing = None;
+        self.arc = None;
+        self.hover = None;
+    }
+
+    fn visit(&mut self, id: u32) {
+        self.close_layers();
+        if id == self.here.query.id {
+            return;
+        }
+        let mut next = Place::default();
+        next.query.id = id;
+        next.query.depth = self.here.query.depth;
+        next.query.sort.clone_from(&self.here.query.sort);
+        let old = std::mem::replace(&mut self.here, next);
+        let track = old.query.id;
+        self.back.push(old);
+        self.future.clear();
+        self.load(Some(track));
+    }
+
+    fn history(&mut self, forward: bool) {
+        let (from, to) = if forward {
+            (&mut self.future, &mut self.back)
+        } else {
+            (&mut self.back, &mut self.future)
+        };
+        if let Some(place) = from.pop() {
+            to.push(std::mem::replace(&mut self.here, place));
+            self.close_layers();
+            self.load(None);
+        }
+    }
+
+    fn parent(&mut self) {
+        if let Some(parent) = self.view.ancestors.last() {
+            if self.back.last().is_some_and(|p| p.query.id == parent.id) {
+                self.history(false);
+            } else {
+                self.visit(parent.id);
+            }
+        }
+    }
+
+    fn open(&mut self) {
+        if self.hover == Some(Hit::Up) {
+            self.parent();
+        } else if let Some(entry) = self.selected() {
+            if entry.dir {
+                self.visit(entry.id);
+            } else {
+                self.info(entry.id);
+            }
+        }
+    }
+
+    fn info(&mut self, id: u32) {
+        if let Some(entry) = self.scan.collect(&[id]).pop() {
+            self.popup = Some(Popup::Info(entry));
+            self.scroll = 0;
+        }
+    }
+
+    fn reveal(&mut self) {
+        let Some(id) = self.selected().map(|e| e.id) else {
+            return;
+        };
+        let q = Query {
+            id,
+            limit: 1,
+            depth: 1,
+            ..Query::default()
+        };
+        if let Some(view) = self.scan.view(&q)
+            && let Some(parent) = view.ancestors.last()
+        {
+            self.visit(parent.id);
+            if !self.here.query.search.is_empty() {
+                self.here.query.search.clear();
+                self.reset_filter();
+            }
+            if let Some(i) = self.view.items.iter().position(|e| e.id == id) {
+                self.here.cursor.index = self.here.query.offset + i;
+            }
+        }
+    }
+
+    fn mark_ids(&self) -> Vec<u32> {
+        self.marks.iter().map(|e| e.id).collect()
+    }
+
+    fn toggle(&mut self) {
+        let Some(id) = self.selected().map(|e| e.id) else {
+            return;
+        };
+        if let Some(pos) = self.marks.iter().position(|e| e.id == id) {
+            self.marks.remove(pos);
+            self.notify("Removed from collector");
+        } else {
+            let mut ids = self.mark_ids();
+            ids.push(id);
+            self.marks = self.scan.collect(&ids);
+            if self.marks.iter().any(|e| e.id == id) {
+                self.notify("Added to collector");
+            } else {
+                self.notify("Included in a collected folder");
+            }
+        }
+    }
+
+    fn copy(&mut self, all: bool) -> io::Result<()> {
+        let payload = if all {
+            if self.marks.is_empty() {
+                self.notify("Collector is empty");
+                return Ok(());
+            }
+            let paths = self
+                .marks
+                .iter()
+                .map(|e| e.path.as_str())
+                .collect::<Vec<_>>();
+            STANDARD.encode(paths.join("\n"))
+        } else {
+            STANDARD.encode(&self.selected().unwrap_or(&self.view.current).path)
+        };
+        let mut out = io::stdout().lock();
+        write!(out, "\x1b]52;c;{payload}\x07")?;
+        out.flush()?;
+        self.notify("Copy requested via OSC 52");
+        Ok(())
+    }
+
+    fn move_by(&mut self, delta: isize) {
+        if self.popup.is_some() {
+            self.scroll = self.scroll.saturating_add_signed(delta);
+        } else if let Some(slot) = self.arc {
+            self.arc = Some(self.chart.next(slot, delta));
+        } else {
+            let cur = self.cursor_mut();
+            cur.index = cur.index.saturating_add_signed(delta);
+        }
+    }
+
+    fn wheel(&mut self, delta: isize) {
+        if self.popup.is_some() || self.arc.is_some() {
+            self.move_by(delta);
+        } else {
+            let page = self.page;
+            let count = self.count();
+            let cur = self.cursor_mut();
+            cur.top = cur
+                .top
+                .saturating_add_signed(delta)
+                .min(count.saturating_sub(page));
+            cur.index = cur.index.clamp(cur.top, cur.top + page - 1);
+        }
+    }
+
+    fn change_sort(&mut self, reverse: bool) {
+        let sort = &mut self.here.query.sort;
+        if reverse {
+            if sort.starts_with('-') {
+                sort.remove(0);
+            } else {
+                sort.insert(0, '-');
+            }
+        } else {
+            let pos = SORTS
+                .iter()
+                .position(|s| *s == sort.trim_start_matches('-'))
+                .unwrap_or(0);
+            *sort = SORTS[(pos + 1) % SORTS.len()].into();
+        }
+        self.reset_filter();
+    }
+
+    fn edit(&mut self, key: KeyEvent) {
+        use KeyCode::*;
+        let pos = self.editing.as_mut().unwrap();
+        let s = &mut self.here.query.search;
+        let prev = s[..*pos].char_indices().next_back().map_or(0, |(i, _)| i);
+        let next = *pos + s[*pos..].chars().next().map_or(0, char::len_utf8);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            Char('u') if ctrl => {
+                s.clear();
+                *pos = 0;
+            }
+            Char(c) if !ctrl && !c.is_control() => {
+                s.insert(*pos, c);
+                *pos += c.len_utf8();
+            }
+            Backspace => {
+                s.replace_range(prev..*pos, "");
+                *pos = prev;
+            }
+            Delete => {
+                s.replace_range(*pos..next, "");
+            }
+            Esc => {
+                s.clear();
+                self.editing = None;
+            }
+            Left => return *pos = prev,
+            Right => return *pos = next,
+            Home => return *pos = 0,
+            End => return *pos = s.len(),
+            Enter | Tab => return self.editing = None,
+            Up => return self.move_by(-1),
+            Down => return self.move_by(1),
+            PageUp => return self.move_by(-(self.page as isize)),
+            PageDown => return self.move_by(self.page as isize),
+            _ => return,
+        }
+        self.reset_filter();
+    }
+
+    fn key(&mut self, key: KeyEvent) -> io::Result<()> {
+        use KeyCode::*;
+        if key.kind == KeyEventKind::Release {
+            return Ok(());
+        }
+        self.notice = None;
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, Char('c' | 'd')) {
+            self.quit = true;
+        } else if self.editing.is_some() {
+            self.edit(key);
+        } else if key.modifiers.contains(KeyModifiers::ALT) && matches!(key.code, Left | Right) {
+            self.history(key.code == Right);
+        } else if (key.modifiers - KeyModifiers::SHIFT).is_empty() {
+            self.command(key.code)?;
+        }
+        self.hover = None;
+        Ok(())
+    }
+
+    fn command(&mut self, key: KeyCode) -> io::Result<()> {
+        use KeyCode::*;
+        match key {
+            Char('q') => self.quit = true,
+            Up | Char('k') => self.move_by(-1),
+            Down | Char('j') => self.move_by(1),
+            PageUp => self.move_by(-(self.page as isize)),
+            PageDown => self.move_by(self.page as isize),
+            Home | Char('g') | End | Char('G') => {
+                let last = matches!(key, End | Char('G'));
+                if self.popup.is_some() {
+                    self.scroll = if last { usize::MAX } else { 0 };
+                } else {
+                    self.arc = None;
+                    self.cursor_mut().index = if last {
+                        self.count().saturating_sub(1)
+                    } else {
+                        0
+                    };
+                }
+            }
+            Esc | Char('?') if self.popup.is_some() => self.popup = None,
+            _ if matches!(self.popup, Some(Popup::Help)) => {}
+            Char('y' | 'Y') => self.copy(key == Char('Y'))?,
+            Char(' ') => self.toggle(),
+            Char('p') => self.reveal(),
+            Enter | Right | Char('l') if self.popup.is_some() => {
+                if self.selected().is_some_and(|e| e.dir) {
+                    self.open();
+                } else {
+                    self.popup = None;
+                }
+            }
+            Left | Backspace | Char('i') if self.popup.is_some() => self.popup = None,
+            _ if self.popup.is_some() => {}
+            Char('?') | F(1) => {
+                self.popup = Some(Popup::Help);
+                self.scroll = 0;
+            }
+            Char('i') => self.info(self.selected().unwrap_or(&self.view.current).id),
+            Char('I') => self.info(self.view.current.id),
+            Char('c') => {
+                self.arc = None;
+                self.review = !self.review;
+            }
+            Enter => self.open(),
+            Left | Backspace | Esc | Char('h') if self.review => self.review = false,
+            Char('C') if self.review => self.marks.clear(),
+            _ if self.review => {}
+            Char('[') => self.history(false),
+            Char(']') => self.history(true),
+            Char('/') => {
+                if self.mode == Mode::Chart {
+                    self.mode = Mode::Split;
+                }
+                self.arc = None;
+                self.editing = Some(self.here.query.search.len());
+            }
+            Esc if !self.here.query.search.is_empty() => {
+                self.here.query.search.clear();
+                self.reset_filter();
+            }
+            Esc if self.arc.is_some() => self.arc = None,
+            Left | Char('h') if self.arc.is_some() => {
+                self.arc = self.chart.inner(self.arc.unwrap())
+            }
+            Right | Char('l') if self.arc.is_some() => {
+                if let Some(outer) = self.chart.outer(self.arc.unwrap()) {
+                    self.arc = Some(outer);
+                } else {
+                    self.open();
+                }
+            }
+            Right | Char('l') => self.open(),
+            Left | Backspace | Char('h') => self.parent(),
+            Char('~') => self.visit(0),
+            Tab | BackTab => {
+                if self.arc.is_some() {
+                    self.arc = None;
+                    if self.mode == Mode::Chart {
+                        self.mode = if self.wide { Mode::Split } else { Mode::List };
+                    }
+                } else {
+                    self.arc = self.visible_arc().or_else(|| self.chart.first());
+                    if !self.wide {
+                        self.mode = Mode::Chart;
+                    } else if self.mode == Mode::List {
+                        self.mode = Mode::Split;
+                    }
+                }
+            }
+            Char('s') => self.change_sort(false),
+            Char('r') => self.change_sort(true),
+            Char('-' | '+' | '=') => {
+                let delta = if key == Char('-') { -1 } else { 1 };
+                let depth = &mut self.here.query.depth;
+                let next = depth.saturating_add_signed(delta).clamp(1, 6);
+                if *depth != next {
+                    *depth = next;
+                    self.load(None);
+                }
+            }
+            Char('v') => {
+                self.arc = None;
+                self.mode = match self.mode {
+                    Mode::Split if self.wide => Mode::List,
+                    Mode::Chart => Mode::Split,
+                    _ => Mode::Chart,
+                };
+            }
+            Char('t') if supports_graphics() => self.pixels = !self.pixels,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn mouse(&mut self, mouse: MouseEvent, zones: &Zones) -> io::Result<bool> {
+        use MouseEventKind::*;
+        let hit = zones.pick(mouse.column as usize, mouse.row as usize, &self.chart);
+        if matches!(mouse.kind, Up(_)) || (mouse.kind == Moved && self.hover == hit) {
+            return Ok(false);
+        }
+        if matches!(mouse.kind, ScrollUp | ScrollDown) {
+            if !matches!(hit, Some(Hit::Arc(_))) {
+                self.arc = None;
+            }
+            let step = if self.arc.is_some() { 1 } else { 3 };
+            self.wheel(if mouse.kind == ScrollUp { -step } else { step });
+            self.hover = None;
+            return Ok(true);
+        }
+        if matches!(self.hover, Some(Hit::Arc(_))) {
+            self.arc = None;
+        }
+        self.hover = hit;
+        match hit {
+            Some(Hit::Row(i) | Hit::Mark(i)) => {
+                self.cursor_mut().index = i;
+                self.arc = None;
+            }
+            Some(Hit::Arc(slot)) => self.arc = Some(slot),
+            _ => {}
+        }
+        if mouse.kind == Down(MouseButton::Right) {
+            if matches!(hit, Some(Hit::Row(_) | Hit::Mark(_) | Hit::Arc(_))) {
+                self.toggle();
+            }
+        } else if matches!(
+            mouse.kind,
+            Down(MouseButton::Left) | Drag(MouseButton::Left)
+        ) {
+            if self.editing.is_some()
+                && let Some(Hit::Key(
+                    key @ (KeyCode::Enter | KeyCode::Esc | KeyCode::Up | KeyCode::Down),
+                )) = hit
+            {
+                self.edit(KeyEvent::new(key, KeyModifiers::NONE));
+                self.hover = None;
+                return Ok(true);
+            }
+            self.editing = None;
+            self.notice = None;
+            match hit {
+                Some(Hit::Seek(i)) => self.cursor_mut().index = i,
+                _ if matches!(mouse.kind, Drag(_)) => {}
+                Some(Hit::Mark(_)) => self.toggle(),
+                Some(Hit::Row(_) | Hit::Arc(_)) => self.open(),
+                Some(Hit::Go(id)) => self.visit(id),
+                Some(Hit::Up) => self.parent(),
+                Some(Hit::Key(key)) => self.command(key)?,
+                None => {}
+            }
+            self.hover = None;
+        }
+        Ok(true)
+    }
+}
+
+fn supports_graphics() -> bool {
+    let term = std::env::var("TERM").unwrap_or_default();
+    !term.starts_with("screen")
+        && !term.starts_with("tmux")
+        && term != "dumb"
+        && std::env::var_os("TMUX").is_none()
+        && (matches!(term.as_str(), "xterm-kitty" | "xterm-ghostty")
+            || std::env::var_os("KITTY_WINDOW_ID").is_some()
+            || std::env::var("TERM_PROGRAM").is_ok_and(|s| s.eq_ignore_ascii_case("ghostty")))
+}
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+struct Terminal {
+    renderer: chart::Renderer,
+    handlers: [(libc::c_int, libc::sighandler_t); 3],
+}
+
+impl Terminal {
+    fn enter() -> io::Result<Self> {
+        STOP.store(false, Ordering::Relaxed);
+        terminal::enable_raw_mode()?;
+        let handlers = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP].map(|signal| {
+            // The handler only sets an atomic. Restore termios from the event loop, not a signal.
+            (signal, unsafe {
+                libc::signal(signal, stop as *const () as libc::sighandler_t)
+            })
+        });
+        let terminal = Self {
+            renderer: chart::Renderer::default(),
+            handlers,
+        };
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            Hide,
+            DisableLineWrap,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        )?;
+        Ok(terminal)
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let mut out = io::stdout().lock();
+        let _ = self.renderer.clear(&mut out);
+        let _ = out.write_all(b"\x1b[?2026l\x1b[0m");
+        let _ = execute!(
+            out,
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            EnableLineWrap,
+            Show,
+            LeaveAlternateScreen
+        );
+        let _ = terminal::disable_raw_mode();
+        for (signal, handler) in self.handlers {
+            if handler != libc::SIG_ERR {
+                unsafe { libc::signal(signal, handler) };
+            }
+        }
+    }
+}
+
+pub fn run(scan: &Scan) -> io::Result<()> {
+    let mut app = App::new(scan)?;
+    let mut term = Terminal::enter()?;
+    let mut metrics = layout::Metrics::read()?;
+    let mut frame = Canvas::default();
+    let mut last = Canvas::default();
+    let mut zones = Zones::default();
+    let mut out = Vec::new();
+    let mut refresh = Instant::now() + REFRESH;
+    let mut dirty = true;
+    while !app.quit && !STOP.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if app.view.scanning && now >= refresh {
+            app.refresh();
+            refresh = Instant::now() + REFRESH;
+            dirty = true;
+        }
+        if app.notice.as_ref().is_some_and(|(_, until)| now >= *until) {
+            app.notice = None;
+            dirty = true;
+        }
+        if dirty {
+            app.wide = metrics.w >= 72 && metrics.h >= 17;
+            let layout = Layout::new(&app, metrics);
+            app.fit(layout.page());
+            frame.reset(metrics.w, metrics.h);
+            zones.reset();
+            out.clear();
+            out.extend_from_slice(b"\x1b[?2026h");
+            layout.draw(
+                &mut app,
+                &mut frame,
+                &mut zones,
+                &mut term.renderer,
+                &mut out,
+            )?;
+            frame.draw(&mut out, &last)?;
+            out.extend_from_slice(b"\x1b[?2026l");
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&out)?;
+            stdout.flush()?;
+            std::mem::swap(&mut last, &mut frame);
+            dirty = false;
+        }
+        let wait = if app.view.scanning {
+            refresh.saturating_duration_since(Instant::now())
+        } else {
+            Duration::from_millis(250)
+        };
+        if !event::poll(wait)? {
+            continue;
+        }
+        dirty = true;
+        match event::read()? {
+            Event::Key(key) => app.key(key)?,
+            Event::Mouse(mouse) => dirty = app.mouse(mouse, &zones)?,
+            Event::Paste(text) if app.editing.is_some() => {
+                let pos = app.editing.as_mut().unwrap();
+                let insert: String = text.chars().filter(|c| !c.is_control()).collect();
+                app.here.query.search.insert_str(*pos, &insert);
+                *pos += insert.len();
+                app.reset_filter();
+            }
+            Event::Resize(_, _) => {
+                metrics = layout::Metrics::read()?;
+                app.hover = None;
+                last = Canvas::default();
+                term.renderer.clear(&mut io::stdout())?;
+            }
+            _ => dirty = false,
+        }
+    }
+    Ok(())
+}

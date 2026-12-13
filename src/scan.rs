@@ -1,0 +1,316 @@
+mod os;
+mod query;
+mod walk;
+
+use crate::model::{Entry, Query, View};
+use std::collections::HashSet;
+use std::fmt::Write;
+use std::io;
+use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+pub struct Scan {
+    shared: Arc<Shared>,
+    cache: Mutex<query::Cache>,
+    started: Instant,
+    capacity: u64,
+    available: u64,
+}
+
+struct Shared {
+    index: RwLock<Index>,
+    cancelled: AtomicBool,
+}
+
+impl Scan {
+    pub fn start(root: PathBuf) -> io::Result<Self> {
+        let started = Instant::now();
+        let fd = os::open_root(&root)?;
+        let meta = os::metadata(&fd)?;
+        let (capacity, available) = os::space(&fd)?;
+        let mut index = Index {
+            root: display(root.as_os_str().as_bytes()),
+            ..Index::default()
+        };
+        let name = root.file_name().unwrap_or(root.as_os_str());
+        index.push(0, name.as_bytes(), &meta);
+        let shared = Arc::new(Shared {
+            index: RwLock::new(index),
+            cancelled: AtomicBool::new(false),
+        });
+        let worker = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("diskbloom-scan".into())
+            .spawn(move || {
+                walk::scan(&worker, fd, meta);
+                worker.index.write().unwrap().elapsed = Some(started.elapsed());
+            })?;
+        Ok(Self {
+            shared,
+            cache: Mutex::default(),
+            started,
+            capacity,
+            available,
+        })
+    }
+
+    pub fn view(&self, q: &Query) -> Option<View> {
+        // Only copy page references under the lock. A long search never holds up publishing.
+        let index = self.shared.index.read().unwrap().clone();
+        if q.id >= index.len {
+            return None;
+        }
+        let mut lineage = Vec::new();
+        let mut id = q.id;
+        while id != 0 {
+            lineage.push(id);
+            id = index.node(id).parent;
+        }
+        let mut ancestors = Vec::with_capacity(lineage.len());
+        let mut current = index.entry_under(0, "");
+        for id in lineage.into_iter().rev() {
+            let next = index.entry_under(id, &current.path);
+            ancestors.push(current);
+            current = next;
+        }
+        let mut view = View {
+            current,
+            ancestors,
+            scanning: index.elapsed.is_none(),
+            scanned: u64::from(index.len - 1),
+            capacity: self.capacity,
+            available: self.available,
+            elapsed_ms: index
+                .elapsed
+                .unwrap_or_else(|| self.started.elapsed())
+                .as_millis() as u64,
+            ..View::default()
+        };
+        if let Some(dir) = index.folder(q.id) {
+            let mut cache = std::mem::take(&mut *self.cache.lock().unwrap());
+            cache.fill(&index, dir, q, &mut view);
+            *self.cache.lock().unwrap() = cache;
+        }
+        Some(view)
+    }
+
+    pub fn collect(&self, ids: &[u32]) -> Vec<Entry> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let index = self.shared.index.read().unwrap().clone();
+        let selected: HashSet<_> = ids.iter().copied().collect();
+        let mut seen = HashSet::with_capacity(selected.len());
+        let mut result = Vec::new();
+        'items: for &id in ids {
+            if id >= index.len || !seen.insert(id) {
+                continue;
+            }
+            let mut parent = id;
+            while parent != 0 {
+                parent = index.node(parent).parent;
+                if selected.contains(&parent) {
+                    continue 'items;
+                }
+            }
+            result.push(index.entry(id));
+        }
+        result
+    }
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.shared.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+const NODES: usize = 4096;
+const FOLDERS: usize = 512;
+const FILE: u32 = u32::MAX;
+
+#[derive(Clone, Default)]
+struct Index {
+    root: String,
+    pages: Vec<Arc<Page>>,
+    folders: Vec<Arc<Vec<Folder>>>,
+    len: u32,
+    folder_count: u32,
+    elapsed: Option<Duration>,
+}
+
+#[derive(Clone)]
+struct Page {
+    nodes: Vec<Node>,
+    names: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct Node {
+    bytes: u64,
+    modified: u64,
+    parent: u32,
+    folder: u32,
+    name: Range<u32>,
+}
+
+#[derive(Clone, Default)]
+struct Folder {
+    inode: u64,
+    bytes: u64,
+    errors: u64,
+    first: u32,
+    children: u32,
+    files: u32,
+    dirs: u32,
+}
+
+impl Folder {
+    // Each directory is listed in full before descending, then its subtree is scanned
+    // depth-first. Both its immediate listings and its entire subtree are contiguous.
+    fn children(&self) -> Range<u32> {
+        self.first..self.first + self.children
+    }
+
+    fn descendants(&self) -> Range<u32> {
+        self.first..self.first + self.files + self.dirs
+    }
+}
+
+impl Index {
+    fn push(&mut self, parent: u32, name: &[u8], meta: &os::Metadata) {
+        let mut folder = FILE;
+        if meta.dir {
+            folder = self.folder_count;
+            if (folder as usize).is_multiple_of(FOLDERS) {
+                self.folders.push(Arc::new(Vec::with_capacity(FOLDERS)));
+            }
+            Arc::make_mut(self.folders.last_mut().unwrap()).push(Folder {
+                inode: meta.inode,
+                bytes: meta.bytes,
+                ..Folder::default()
+            });
+            self.folder_count += 1;
+        }
+        if (self.len as usize).is_multiple_of(NODES) {
+            self.pages.push(Arc::new(Page {
+                nodes: Vec::with_capacity(NODES),
+                names: Vec::new(),
+            }));
+        }
+        let page = Arc::make_mut(self.pages.last_mut().unwrap());
+        let start = page.names.len() as u32;
+        page.names.extend_from_slice(name);
+        page.nodes.push(Node {
+            bytes: meta.bytes,
+            modified: meta.modified,
+            parent,
+            folder,
+            name: start..page.names.len() as u32,
+        });
+        self.len += 1;
+    }
+
+    fn node(&self, id: u32) -> &Node {
+        &self.pages[id as usize / NODES].nodes[id as usize % NODES]
+    }
+
+    fn name(&self, id: u32) -> &[u8] {
+        let page = &self.pages[id as usize / NODES];
+        let range = &page.nodes[id as usize % NODES].name;
+        &page.names[range.start as usize..range.end as usize]
+    }
+
+    fn folder(&self, id: u32) -> Option<&Folder> {
+        let slot = self.node(id).folder;
+        (slot != FILE).then(|| &self.folders[slot as usize / FOLDERS][slot as usize % FOLDERS])
+    }
+
+    fn folder_mut(&mut self, id: u32) -> &mut Folder {
+        let slot = self.node(id).folder as usize;
+        &mut Arc::make_mut(&mut self.folders[slot / FOLDERS])[slot % FOLDERS]
+    }
+
+    fn bytes(&self, id: u32) -> u64 {
+        self.folder(id)
+            .map_or_else(|| self.node(id).bytes, |d| d.bytes)
+    }
+
+    fn entry_under(&self, id: u32, parent: &str) -> Entry {
+        let name = display(self.name(id));
+        let path = if id == 0 {
+            self.root.clone()
+        } else {
+            let mut path = String::with_capacity(parent.len() + 1 + name.len());
+            path.push_str(parent);
+            if !parent.ends_with('/') {
+                path.push('/');
+            }
+            path.push_str(&name);
+            path
+        };
+        let folder = self.folder(id);
+        Entry {
+            id,
+            name,
+            path,
+            dir: folder.is_some(),
+            bytes: self.bytes(id),
+            files: folder.map_or(0, |f| u64::from(f.files)),
+            dirs: folder.map_or(0, |f| u64::from(f.dirs)),
+            modified: self.node(id).modified,
+            errors: folder.map_or(0, |f| f.errors),
+            children: Vec::new(),
+        }
+    }
+
+    fn entry(&self, id: u32) -> Entry {
+        let mut ancestors = Vec::new();
+        let mut parent = self.node(id).parent;
+        while parent != 0 {
+            ancestors.push(parent);
+            parent = self.node(parent).parent;
+        }
+        if ancestors.is_empty() {
+            return self.entry_under(id, &self.root);
+        }
+        let mut path = self.root.clone();
+        for ancestor in ancestors.into_iter().rev() {
+            if !path.ends_with('/') {
+                path.push('/');
+            }
+            append_display(&mut path, self.name(ancestor));
+        }
+        self.entry_under(id, &path)
+    }
+}
+
+fn display(bytes: &[u8]) -> String {
+    let mut name = String::with_capacity(bytes.len());
+    append_display(&mut name, bytes);
+    name
+}
+
+fn append_display(out: &mut String, bytes: &[u8]) {
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+            {
+                out.extend(c.escape_default());
+            } else {
+                out.push(c);
+            }
+        }
+        for byte in chunk.invalid() {
+            write!(out, "\\x{byte:02x}").unwrap();
+        }
+    }
+}

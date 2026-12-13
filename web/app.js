@@ -1,0 +1,1000 @@
+'use strict';
+
+const $ = id => document.getElementById(id);
+const compact = matchMedia('(max-width: 900px)');
+const narrow = matchMedia('(max-width: 560px)');
+function searchHint() {
+  $('search').placeholder = narrow.matches ? 'Search' : 'Search files & folders';
+}
+searchHint();
+narrow.addEventListener('change', searchHint);
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const palette = ['#67e6ca', '#8b9bfb', '#c292f3', '#f98eaf', '#fdb56c', '#f8d47b',
+  '#67bbfc', '#8896b2', '#a2d986', '#e997dd', '#6ed3e3', '#f79782'];
+const number = new Intl.NumberFormat();
+const shortDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+const longDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+const limit = 150;
+let query = { id: 0, depth: 4, sort: 'size', offset: 0, search: '', limit };
+let view, selected, activeRow, pendingView, pollTimer, searchTimer, toastTimer;
+let rows = new Map();
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function setIcon(parent, name) {
+  parent.querySelector('use').setAttribute('href', `#i-${name}`);
+}
+
+function icon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.classList.add('icon');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.append(document.createElementNS(svg.namespaceURI, 'use'));
+  setIcon(svg, name);
+  return svg;
+}
+
+function count(n, label) {
+  return `${number.format(n)} ${label}${n === 1 ? '' : 's'}`;
+}
+
+function size(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB'];
+  let value = bytes, unit = 0;
+  while (value >= 999.5 && unit < units.length - 1) {
+    value /= 1000;
+    unit++;
+  }
+  return `${Number(value.toPrecision(3))} ${units[unit]}`;
+}
+
+function percent(part, whole) {
+  if (!whole || !part) return '0%';
+  if (part === whole) return '100%';
+  const n = part * 100 / whole;
+  return n < .1 ? '<0.1%' : n > 99.9 ? '>99.9%' : `${n.toFixed(1)}%`;
+}
+
+function date(entry, format = shortDate) {
+  return entry.modified ? format.format(entry.modified * 1000) : 'Unknown';
+}
+
+function relative(entry) {
+  return entry.path.slice(view.current.path === '/' ? 1 : view.current.path.length + 1);
+}
+
+function announce(message) {
+  const toast = $('toast');
+  toast.textContent = message;
+  toast.hidden = false;
+  toast.showPopover?.();
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toast.hidePopover?.();
+    toast.hidden = true;
+  }, 2250);
+}
+
+async function api(route, args, signal) {
+  const response = await fetch(`/api/${route}?${new URLSearchParams(args)}`, {
+    headers: { 'X-Diskbloom': '1' }, cache: 'no-store', signal,
+  });
+  if (!response.ok) throw new Error(`Could not load ${route} (${response.status})`);
+  return response.json();
+}
+
+// A wedge uses the current folder's byte scale at every depth. Its children
+// may occupy less than its full span: omitted entries are not free space.
+const map = (() => {
+  const canvas = $('chart');
+  const tip = $('hover');
+  const ctx = canvas.getContext('2d');
+  const turn = 2 * Math.PI;
+  const background = [13, 16, 25];
+  const colors = palette.map(hex => hex.match(/\w\w/g).map(v => parseInt(v, 16)));
+  const mix = (a, b, t) => a + (b - a) * t;
+  const clamp = (v, max) => Math.min(max, Math.max(0, v));
+  const rgb = (a, b, t) => `rgb(${mix(a[0], b[0], t) | 0},${mix(a[1], b[1], t) | 0},${mix(a[2], b[2], t) | 0})`;
+  let scene, animation, focus, frame, width, height, radius, gap;
+  let pointer, hovered, tipWidth, tipHeight;
+
+  function layout(data) {
+    const arcs = new Map(), branches = new Map();
+    const scale = data.current.bytes ? turn / data.current.bytes : 0;
+    let levels = 0;
+    function ring(entries, parent, depth, start, end) {
+      for (let i = 0; i < entries.length && start < end; i++) {
+        const item = entries[i];
+        if (!item.bytes) continue;
+        const index = parent ? parent.index : i % palette.length;
+        const shade = depth ? Math.min(.54, depth * .096 + (i % 3) * .04) : 0;
+        const tint = colors[index].map((c, channel) => mix(c, background[channel], shade));
+        const arc = {
+          item, parent, depth, index, tint, start,
+          top: parent ? parent.top : item,
+          end: Math.min(end, start + item.bytes * scale),
+          base: rgb(tint, tint, 0),
+          faded: rgb(tint, background, .38),
+          lit: rgb(colors[index], [255, 255, 255], .24),
+        };
+        arcs.set(item.id, arc);
+        if (!parent) branches.set(item.name, arc);
+        levels = Math.max(levels, depth + 1);
+        if (item.children.length) ring(item.children, arc, depth + 1, start, arc.end);
+        start = arc.end;
+      }
+    }
+    ring(data.chart, null, 0, 0, turn);
+    const hub = Math.min(radius * .63, Math.max(59, radius * [ .45, .49, .405, .35, .315, .30, .29 ][levels]));
+    const bounds = [hub];
+    for (let i = 1; i <= levels; i++) {
+      const p = i / levels;
+      bounds.push(mix(hub, radius, p + .16 * p * (1 - p)));
+    }
+    for (const arc of arcs.values()) {
+      arc.inner = bounds[arc.depth];
+      arc.outer = bounds[arc.depth + 1];
+    }
+    return { id: data.current.id, arcs, branches, hub, bounds };
+  }
+
+  // Project new and departing rings into one another's coordinate systems.
+  // Matching nodes animate by ID even when several levels were skipped.
+  function project(arc, target, into, outOf) {
+    let { start, end, depth } = arc;
+    if (into) {
+      const scale = (into.end - into.start) / turn;
+      start = into.start + start * scale;
+      end = into.start + end * scale;
+      depth += into.depth + 1;
+    } else if (outOf) {
+      const scale = turn / (outOf.end - outOf.start);
+      start = clamp((start - outOf.start) * scale, turn);
+      end = clamp((end - outOf.start) * scale, turn);
+      depth -= outOf.depth + 1;
+    }
+    const inner = target.bounds[clamp(depth, target.bounds.length - 1)];
+    return { start, end, inner, outer: inner, tint: arc.tint };
+  }
+
+  function transition(before, after) {
+    const into = before.arcs.get(after.id), outOf = after.arcs.get(before.id);
+    const steps = [];
+    for (const a of before.arcs.values()) {
+      if (!after.arcs.has(a.item.id)) steps.push([a, project(a, after, outOf, into)]);
+    }
+    for (const b of after.arcs.values()) {
+      const a = before.arcs.get(b.item.id) || project(b, before, into, outOf);
+      if (a.start !== b.start || a.end !== b.end || a.inner !== b.inner || a.outer !== b.outer || a.index !== b.index) {
+        steps.push([a, b]);
+      }
+    }
+    if (!steps.length) return null;
+    const moving = new Set(steps.map(([, b]) => b.item?.id));
+    for (const b of after.arcs.values()) if (!moving.has(b.item.id)) steps.push([b, b]);
+    return { start: performance.now(), duration: before.id === after.id ? 280 : 475, steps, fromHub: before.hub };
+  }
+
+  function segment(start, end, inner, outer, fill, active) {
+    const span = end - start;
+    if (span * outer < .25 || outer - inner < .4) return;
+    const width = Math.min(gap, span * inner * .31, (outer - inner) * .25);
+    const round = Math.min(width * .65, span * inner * .12);
+    const inset = width / 2 + round;
+    const r1 = inner + inset, r2 = outer - inset;
+    ctx.beginPath();
+    ctx.arc(0, 0, r2, start + inset / r2, end - inset / r2);
+    ctx.arc(0, 0, r1, end - inset / r1, start + inset / r1, true);
+    ctx.closePath();
+    if (active) {
+      ctx.strokeStyle = '#faffff';
+      ctx.lineWidth = round * 2 + Math.min(width * 1.15, 3.4);
+      ctx.stroke();
+    }
+    ctx.fillStyle = ctx.strokeStyle = fill;
+    ctx.lineWidth = round * 2;
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  function dial() {
+    ctx.lineWidth = 1;
+    for (let i = 0; i < 100; i++) {
+      const angle = i * turn / 100;
+      const x = Math.cos(angle), y = Math.sin(angle);
+      const outer = radius + (i % 10 ? 9 : 13);
+      ctx.strokeStyle = i % 10 ? '#252c3b' : '#414b60';
+      ctx.beginPath();
+      ctx.moveTo(x * (radius + 6), y * (radius + 6));
+      ctx.lineTo(x * outer, y * outer);
+      ctx.stroke();
+    }
+  }
+
+  function schedule() {
+    if (!frame) frame = requestAnimationFrame(paint);
+  }
+
+  function setHub(r) {
+    $('hub').style.setProperty('--diameter', `${r * 2}px`);
+  }
+
+  function paint(now) {
+    ctx.clearRect(-height / 2, -width / 2, height, width);
+    dial();
+    if (animation) {
+      const t = clamp((now - animation.start) / animation.duration, 1);
+      if (t < 1) {
+        const p = .5 - .5 * Math.cos(Math.PI * t);
+        setHub(mix(animation.fromHub, scene.hub, p));
+        for (const [a, b] of animation.steps) {
+          segment(mix(a.start, b.start, p), mix(a.end, b.end, p),
+            mix(a.inner, b.inner, p), mix(a.outer, b.outer, p), rgb(a.tint, b.tint, p), false);
+        }
+        frame = requestAnimationFrame(paint);
+        return;
+      }
+      animation = null;
+      setHub(scene.hub);
+    }
+    if (pointer) hover();
+    frame = 0;
+    for (const arc of scene.arcs.values()) {
+      const active = arc === focus;
+      const fill = active ? arc.lit : focus && focus.top !== arc.top ? arc.faded : arc.base;
+      segment(arc.start, arc.end, arc.inner, arc.outer, fill, active);
+    }
+  }
+
+  function update(animate) {
+    const before = scene;
+    scene = layout(view);
+    focus = null;
+    animation = animate && before && !reducedMotion.matches ? transition(before, scene) : null;
+    if (animation) hideTip();
+    setHub(animation ? animation.fromHub : scene.hub);
+    schedule();
+  }
+
+  function resize() {
+    const rect = $('plot').getBoundingClientRect();
+    width = rect.width;
+    height = rect.height;
+    const pixels = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * pixels);
+    canvas.height = Math.round(height * pixels);
+    ctx.setTransform(0, -pixels, pixels, 0, canvas.width / 2, canvas.height / 2);
+    ctx.lineJoin = 'round';
+    radius = Math.max(25, Math.min(width, height) / 2 - 16);
+    gap = Math.min(3.35, Math.max(1.65, radius / 90));
+    if (view) {
+      const id = focus?.item.id;
+      update(false);
+      focus = scene.arcs.get(id);
+    }
+  }
+
+  function hit(point) {
+    if (!scene || animation) return;
+    const x = point.x - width / 2, y = point.y - height / 2;
+    const r = Math.hypot(x, y);
+    if (r < scene.hub || r > radius) return;
+    const angle = (Math.atan2(y, x) + turn * 1.25) % turn;
+    for (const arc of scene.arcs.values()) {
+      if (r >= arc.inner && r < arc.outer && angle >= arc.start && angle < arc.end) return arc.item;
+    }
+  }
+
+  function branch(item) {
+    if (!scene || !item || item.id === scene.id) return;
+    const exact = scene.arcs.get(item.id);
+    if (exact) return exact;
+    const path = relative(item);
+    const slash = path.indexOf('/');
+    if (slash !== -1) return scene.branches.get(path.slice(0, slash));
+  }
+
+  function highlight(arc) {
+    if (arc !== focus) {
+      focus = arc;
+      schedule();
+    }
+  }
+
+  function localPoint(event) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (event.clientX - rect.left) * width / rect.width,
+      y: (event.clientY - rect.top) * height / rect.height,
+    };
+  }
+
+  function hideTip() {
+    hovered = null;
+    tip.hidden = true;
+    canvas.style.cursor = '';
+  }
+
+  function leave() {
+    pointer = null;
+    hideTip();
+  }
+
+  function hover() {
+    const point = localPoint(pointer);
+    const entry = hit(point);
+    if (!entry) {
+      if (hovered) {
+        hideTip();
+        highlight(null);
+      }
+      return;
+    }
+    if (entry !== hovered) {
+      hovered = entry;
+      const arc = scene.arcs.get(entry.id);
+      const parent = arc.parent?.item || view.current;
+      canvas.style.cursor = 'pointer';
+      tip.style.setProperty('--accent', palette[arc.index]);
+      $('hover-name').textContent = entry.name;
+      $('hover-stats').textContent = `${size(entry.bytes)} · ${percent(entry.bytes, parent.bytes)} of ${parent.name}`;
+      tip.hidden = false;
+      tipWidth = tip.offsetWidth;
+      tipHeight = tip.offsetHeight;
+      select(entry);
+    }
+    const x = point.x + 16 + tipWidth <= width ? point.x + 16 : point.x - tipWidth - 16;
+    const y = point.y + 16 + tipHeight <= height ? point.y + 16 : point.y - tipHeight - 16;
+    tip.style.transform = `translate(${Math.max(0, Math.round(x))}px, ${Math.max(0, Math.round(y))}px)`;
+  }
+
+  canvas.addEventListener('pointermove', event => {
+    if (event.pointerType === 'touch') return;
+    pointer = event;
+    if (!animation) hover();
+  });
+  canvas.addEventListener('pointerleave', leave);
+  canvas.addEventListener('pointercancel', leave);
+  window.addEventListener('blur', leave);
+  window.addEventListener('keydown', leave);
+  canvas.addEventListener('click', event => activate(hit(localPoint(event)), event.shiftKey));
+  canvas.addEventListener('contextmenu', event => {
+    const entry = hit(localPoint(event));
+    if (entry) {
+      event.preventDefault();
+      select(entry);
+      details(entry);
+    }
+  });
+  resize();
+  new ResizeObserver(resize).observe($('plot'));
+  return { update, highlight, branch, focused: () => !!focus, byId: id => scene.arcs.get(id)?.item, empty: () => !scene.arcs.size };
+})();
+
+function accent(entry) {
+  return palette[map.branch(entry)?.index ?? (entry.id === view.current.id ? 0 : 7)];
+}
+
+function renderFolder() {
+  const { current, ancestors } = view;
+  $('loading').hidden = true;
+  $('plot').classList.add('ready');
+  $('hub').hidden = false;
+  $('hub-name').textContent = current.name;
+  $('hub-size').textContent = size(current.bytes);
+  $('hub').title = ancestors.length ? `Up to ${ancestors.at(-1).name}` : `Scan details for ${current.path}`;
+  $('hub-up').querySelector('span').textContent = ancestors.length ? 'Go up' : 'Scan root';
+  setIcon($('hub-up'), ancestors.length ? 'up' : 'drive');
+  $('up').disabled = !ancestors.length;
+  breadcrumbs();
+}
+
+function breadcrumbs() {
+  if (!view) return;
+  const { current, ancestors } = view;
+  const nav = $('breadcrumbs');
+  nav.replaceChildren();
+  for (const dir of [...ancestors, current]) {
+    const button = el('button');
+    if (dir.id === 0) button.append(icon('home'));
+    else nav.append(icon('right'));
+    button.append(el('span', 'truncate', dir.name));
+    button.title = dir.path;
+    button.onclick = () => dir.id === current.id ? details(current) : go(dir.id);
+    if (dir.id === current.id) button.setAttribute('aria-current', 'location');
+    nav.append(button);
+  }
+  if (!ancestors.length || nav.scrollWidth <= nav.clientWidth) return;
+  const more = el('label', 'picker', '…');
+  const menu = el('select');
+  menu.setAttribute('aria-label', 'Jump to an ancestor');
+  menu.append(new Option('Jump to…', ''));
+  menu.options[0].disabled = true;
+  menu.onchange = () => go(Number(menu.value));
+  more.append(menu);
+  nav.prepend(more);
+  for (const [i, dir] of ancestors.entries()) {
+    more.nextElementSibling.remove();
+    menu.append(new Option(dir.path, dir.id));
+    if (i === ancestors.length - 1 || nav.scrollWidth <= nav.clientWidth) break;
+    more.nextElementSibling.remove();
+  }
+  menu.selectedIndex = 0;
+}
+new ResizeObserver(breadcrumbs).observe($('breadcrumbs'));
+
+function renderInspector(entry, arc) {
+  const root = view.current;
+  const color = accent(entry);
+  $('inspector').hidden = false;
+  $('inspector').style.setProperty('--accent', color);
+  $('inspect').title = `${entry.path} · View details (I)`;
+  $('detail-name').textContent = entry.name;
+  setIcon($('inspect'), entry.dir ? 'folder' : 'file');
+  const [amount, unit] = size(entry.bytes).split(' ');
+  $('detail-size').replaceChildren(amount, ' ', el('small', '', unit));
+  $('detail-size').title = count(entry.bytes, 'byte');
+  $('share').replaceChildren(el('strong', '', percent(entry.bytes, root.bytes)), ` of ${root.name}`);
+  $('share').title = $('share').textContent;
+  const meta = $('metadata');
+  meta.replaceChildren();
+  if (entry.dir) {
+    meta.append(el('span', '', count(entry.files, 'file')), el('span', '', count(entry.dirs, 'folder')));
+  } else {
+    meta.append(el('span', '', 'File'), el('span', '', count(entry.bytes, 'byte')));
+  }
+  const parent = arc?.item.id === entry.id && arc.parent?.item;
+  if (entry.errors) meta.append(el('span', 'warning', count(entry.errors, 'read error')));
+  else if (parent) meta.append(el('span', '', `${percent(entry.bytes, parent.bytes)} of ${parent.name}`));
+  else if (entry.modified) meta.append(el('span', '', date(entry)));
+  meta.title = `Modified: ${date(entry, longDate)}`;
+  updateCollectButton($('collect'), entry);
+
+  const caption = $('caption');
+  caption.style.setProperty('--accent', color);
+  if (map.empty()) {
+    caption.textContent = view.scanning ? 'Scanning this folder…' : root.errors ? 'Some items could not be read' :
+      !root.files && !root.dirs ? 'This folder is empty' : root.bytes ? 'Small items are shown in the list' : 'No allocated space to map';
+    return;
+  }
+  const button = el('button');
+  button.title = entry.path;
+  button.onclick = () => details(entry);
+  const path = el('span', 'truncate');
+  if (entry.id !== root.id) {
+    const nested = relative(entry).split('/');
+    nested.pop();
+    path.append(el('span', 'trail', [root.name, ...nested].join(' / ')));
+  }
+  path.append(entry.name);
+  button.append(icon(entry.dir ? 'folder' : 'file'), path, el('span', 'size', size(entry.bytes)));
+  caption.replaceChildren(button);
+}
+
+function select(entry, emphasize = true) {
+  const arc = map.branch(entry);
+  map.highlight(emphasize ? arc : null);
+  if (selected === entry) return;
+  selected = entry;
+  const nextRow = rows.get(entry.id) || rows.get(arc?.top.id);
+  const tabStop = nextRow || rows.values().next().value;
+  if (activeRow !== tabStop) {
+    if (activeRow) {
+      activeRow.classList.remove('active');
+      activeRow.querySelector('.entry').tabIndex = -1;
+      activeRow.querySelector('.collect').tabIndex = -1;
+    }
+    if (tabStop) {
+      tabStop.querySelector('.entry').tabIndex = 0;
+      tabStop.querySelector('.collect').tabIndex = 0;
+    }
+    activeRow = tabStop;
+  }
+  activeRow?.classList.toggle('active', !!nextRow);
+  renderInspector(entry, arc);
+}
+
+function renderList() {
+  const { current, total, items } = view;
+  const { offset, search } = query;
+  const sort = query.sort.replace('-', '');
+  $('heading').textContent = `${search ? 'Matches in' : 'Contents of'} ${current.name}`;
+  $('heading').title = search ? `${number.format(total)} matches for “${search}” in ${current.path}` : current.path;
+  $('count').textContent = number.format(total);
+  const list = $('items');
+  list.className = sort;
+  const fragment = document.createDocumentFragment();
+  rows = new Map();
+  activeRow = null;
+  const maxBytes = view.chart[0]?.bytes || Math.max(...items.map(entry => entry.bytes));
+  for (const item of items) {
+    const row = $('row').content.firstElementChild.cloneNode(true);
+    row.dataset.index = rows.size;
+    rows.set(item.id, row);
+    row.style.setProperty('--accent', accent(item));
+    const button = row.querySelector('.entry');
+    button.title = `${item.path}\n${count(item.bytes, 'byte')}`;
+    button.setAttribute('aria-label', `${item.dir ? 'Open folder' : 'Inspect file'} ${item.name}, ${size(item.bytes)}, ${percent(item.bytes, current.bytes)}`);
+    if (!item.dir) setIcon(button, 'file');
+    button.querySelector('.name').textContent = item.name;
+    if (search) {
+      const parent = relative(item).split('/').slice(0, -1);
+      button.querySelector('.label').append(el('small', 'truncate', [current.name, ...parent].join(' / ')));
+    }
+    button.querySelector('.bar span').style.width = `${maxBytes ? 100 * item.bytes / maxBytes : 0}%`;
+    button.querySelector('.bytes').textContent = size(item.bytes);
+    button.querySelector('.stat').textContent = sort === 'files' ? (item.dir ? number.format(item.files) : '—') :
+      sort === 'modified' ? date(item) : percent(item.bytes, current.bytes);
+    updateCollectButton(row.querySelector('.collect'), item);
+    fragment.append(row);
+  }
+  list.replaceChildren(fragment);
+  $('empty').hidden = !!items.length;
+  if (!items.length) {
+    const message = search ? 'No matching files or folders' : view.scanning ? 'Scanning…' :
+      current.errors ? 'Could not read all contents' : 'This folder is empty';
+    $('empty').replaceChildren(icon(search ? 'find' : 'folder'), el('span', '', message));
+    if (search) {
+      const clear = el('button', '', 'Clear search');
+      clear.onclick = clearSearch;
+      $('empty').append(clear);
+    }
+  }
+  $('pages').hidden = total <= limit;
+  $('previous').disabled = !offset;
+  $('next').disabled = offset + items.length >= total;
+  $('range').textContent = `${number.format(offset + 1)}–${number.format(offset + items.length)} of ${number.format(total)}`;
+}
+
+let rootBreakdown = [], renderedDepth;
+function renderDisk() {
+  const root = view.ancestors[0] || view.current;
+  const { capacity, available, scanning, scanned, elapsed_ms } = view;
+  const used = Math.max(0, capacity - available);
+  $('used').textContent = capacity ? size(used) : '—';
+  $('free').textContent = capacity ? size(available) : '—';
+  $('disk').title = capacity ? `${size(used)} used of ${size(capacity)} · View scan details` : 'View scan details';
+  const bar = $('capacity-bar');
+  bar.replaceChildren();
+  if (view.current.id === 0) rootBreakdown = view.chart.map(item => item.bytes);
+  let remaining = used;
+  function portion(bytes, color) {
+    const n = Math.min(remaining, bytes);
+    if (n <= 0) return;
+    const span = el('span');
+    span.style.width = `${n * 100 / capacity}%`;
+    span.style.backgroundColor = color;
+    bar.append(span);
+    remaining -= n;
+  }
+  rootBreakdown.forEach((bytes, i) => portion(bytes, palette[i % palette.length]));
+  portion(remaining, '#69758f');
+  $('indicator').classList.toggle('spinner', scanning);
+  const duration = elapsed_ms < 1000 ? `${elapsed_ms} ms` : `${(elapsed_ms / 1000).toFixed(1)} s`;
+  $('progress').textContent = `${scanning ? 'Scanning' : 'Scanned'} ${count(scanned, 'item')} · ${duration}`;
+  $('warnings').hidden = !root.errors;
+  $('warnings').textContent = count(root.errors, 'read error');
+  $('scan-root').textContent = root.path;
+  properties($('scan-stats'), [
+    ['Capacity', capacity ? size(capacity) : 'Unknown'], ['Used', capacity ? size(used) : 'Unknown'],
+    ['Available', capacity ? size(available) : 'Unknown'], ['Scanned space', `${size(root.bytes)} · ${count(root.bytes, 'byte')}`],
+    ['Items', `${count(root.files, 'file')} · ${count(root.dirs, 'folder')}`],
+    [scanning ? 'Scanning' : 'Scan complete', duration], ['Read errors', number.format(root.errors)],
+  ]);
+}
+
+function syncControls() {
+  $('search').value = query.search;
+  $('depth').value = query.depth;
+  $('ring-label').textContent = count(query.depth, 'ring');
+  $('sort').value = query.sort.replace('-', '');
+  $('sort-label').textContent = $('sort').selectedOptions[0].textContent;
+  const desc = query.sort.startsWith('-') === ($('sort').value === 'name');
+  $('reverse').classList.toggle('desc', desc);
+  $('reverse').title = `${desc ? 'Descending' : 'Ascending'} · Reverse order`;
+  $('back').disabled = position === 0;
+  $('forward').disabled = position === historyEntries.length - 1;
+}
+
+const historyEntries = [{ query }];
+let position = 0;
+const session = Date.now();
+history.replaceState({ session, position }, '');
+
+function remember() {
+  historyEntries[position] = { query, id: selected?.id, top: $('items').scrollTop };
+}
+
+function go(id, focusId, reveal) {
+  if (id === query.id && !query.search && !reveal) return;
+  remember();
+  query = { ...query, id, offset: 0, search: '' };
+  historyEntries.splice(++position, Infinity, { query });
+  history.pushState({ session, position }, '');
+  load({ id: focusId, navigate: true, reveal });
+}
+
+function goUp() {
+  const parent = view?.ancestors.at(-1);
+  if (parent) go(parent.id, view.current.id);
+}
+
+window.addEventListener('popstate', event => {
+  if (event.state?.session !== session) return;
+  remember();
+  position = event.state.position;
+  const saved = historyEntries[position];
+  query = { ...saved.query, depth: query.depth };
+  load({ id: saved.id, top: saved.top, navigate: true });
+});
+
+function stopLoading() {
+  clearTimeout(pollTimer);
+  clearTimeout(searchTimer);
+  pendingView?.abort();
+}
+
+async function load(options = {}) {
+  stopLoading();
+  const controller = new AbortController();
+  pendingView = controller;
+  syncControls();
+  $('connection').hidden = true;
+  $('items').setAttribute('aria-busy', 'true');
+  let data;
+  try {
+    data = await api('view', query, controller.signal);
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    $('loading').hidden = true;
+    $('items').removeAttribute('aria-busy');
+    $('problem').textContent = 'Cannot reach the scan. Make sure Diskbloom is still running.';
+    $('connection').hidden = false;
+    $('retry').onclick = () => load(options);
+    return;
+  }
+  if (controller.signal.aborted) return;
+  if (options.reveal && !query.search && !data.items.some(item => item.id === options.id)) {
+    query = { ...query, search: options.reveal };
+    return load(options);
+  }
+  const previous = view;
+  const same = previous?.current.id === data.current.id;
+  const keep = options.keep && same;
+  const oldFocus = $('items').contains(document.activeElement);
+  const top = keep ? $('items').scrollTop : options.top || 0;
+  const id = keep ? selected?.id : options.id;
+  const emphasize = options.highlight || (keep && map.focused());
+  view = data;
+  if (!same || previous.scanning || renderedDepth !== query.depth) {
+    map.update(!options.poll);
+    renderedDepth = query.depth;
+  }
+  if (!same) renderFolder();
+  else $('hub-size').textContent = size(data.current.bytes);
+  renderList();
+  renderDisk();
+  const choice = data.items.find(entry => entry.id === id) || map.byId(id) ||
+    (options.last ? data.items.at(-1) : data.items[0]) || data.current;
+  selected = null;
+  select(choice, !!emphasize);
+  $('items').scrollTop = top;
+  $('items').removeAttribute('aria-busy');
+  if (options.navigate && compact.matches) window.scrollTo({ top: 0, behavior: 'instant' });
+  if (options.keyboard || options.reveal || (oldFocus && !compact.matches)) focusRow();
+  if (compact.matches && (options.page || (options.keyboard && !activeRow))) $('heading').scrollIntoView();
+  if (previous?.scanning && collected.length && !collectRequest) syncCollection();
+  if (data.scanning) pollTimer = setTimeout(() => load({ keep: true, poll: true }), 850);
+}
+
+function search(text) {
+  stopLoading();
+  query = { ...query, offset: 0, search: text };
+  searchTimer = setTimeout(load, text ? 135 : 0);
+}
+
+function clearSearch() {
+  $('search').value = '';
+  search('');
+}
+
+function depth(value) {
+  if (value < 1 || value > 6 || value === query.depth) return;
+  query = { ...query, depth: value };
+  load({ keep: true });
+}
+
+function sortBy(sort) {
+  query = { ...query, sort, offset: 0 };
+  load();
+}
+
+function page(delta, keyboard = false) {
+  const offset = query.offset + delta * limit;
+  if (offset >= 0 && offset < view.total) {
+    query = { ...query, offset };
+    load({ page: !keyboard, last: keyboard && delta < 0, keyboard, highlight: keyboard });
+  }
+}
+
+function activate(entry, shift) {
+  if (!entry) return;
+  select(entry);
+  if (shift) toggle(entry);
+  else if (entry.dir && entry.id !== view.current.id) go(entry.id);
+  else details(entry);
+}
+
+function focusRow() {
+  if (!activeRow) return;
+  activeRow.querySelector('.entry').focus({ preventScroll: true });
+  activeRow.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+function move(delta) {
+  const items = view.items;
+  if (!items.length) return;
+  const current = activeRow ? Number(activeRow.dataset.index) : -1;
+  const next = delta === Infinity ? items.length - 1 : delta === -Infinity ? 0 : current + delta;
+  if (next < 0 || next >= items.length) page(Math.sign(delta), true);
+  else {
+    select(items[next]);
+    focusRow();
+  }
+}
+
+function rowItem(event) {
+  const row = event.target.closest('.row');
+  return row && view.items[row.dataset.index];
+}
+
+$('items').addEventListener('focusin', event => {
+  const entry = rowItem(event);
+  if (entry && event.target.matches(':focus-visible')) select(entry);
+});
+$('items').onpointermove = event => {
+  if (event.pointerType === 'touch') return;
+  const entry = rowItem(event);
+  if (entry) select(entry);
+};
+$('items').onclick = event => {
+  const entry = rowItem(event);
+  if (entry) activate(entry, event.shiftKey || !!event.target.closest('.collect'));
+};
+$('items').oncontextmenu = event => {
+  const entry = rowItem(event);
+  if (entry) {
+    event.preventDefault();
+    select(entry);
+    details(entry);
+  }
+};
+$('search').oninput = event => search(event.target.value);
+$('clear-search').onclick = clearSearch;
+$('depth').onchange = event => depth(Number(event.target.value));
+$('sort').onchange = event => sortBy(event.target.value);
+$('reverse').onclick = () => sortBy(query.sort.startsWith('-') ? query.sort.slice(1) : `-${query.sort}`);
+$('previous').onclick = () => page(-1);
+$('next').onclick = () => page(1);
+$('up').onclick = goUp;
+$('back').onclick = () => history.back();
+$('forward').onclick = () => history.forward();
+$('hub').onclick = () => view.ancestors.length ? goUp() : $('scan').showModal();
+$('status').onclick = $('disk').onclick = () => { if (view) $('scan').showModal(); };
+$('help').onclick = $('shortcuts').onclick = () => $('guide').showModal();
+$('inspect').onclick = () => details(selected);
+$('copy').onclick = () => copyPaths([selected]);
+$('collect').onclick = () => toggle(selected);
+
+function properties(list, pairs) {
+  list.replaceChildren();
+  for (const [key, value] of pairs) list.append(el('dt', '', key), el('dd', '', value));
+}
+
+let inspected;
+function details(entry) {
+  inspected = entry;
+  const dialog = $('details');
+  dialog.style.setProperty('--accent', accent(entry));
+  setIcon(dialog, entry.dir ? 'folder' : 'file');
+  $('title').textContent = entry.name;
+  $('path').textContent = entry.path;
+  const stats = [
+    ['Kind', entry.dir ? 'Folder' : 'File'],
+    ['Allocated', `${size(entry.bytes)} · ${count(entry.bytes, 'byte')}`],
+    ['Modified', date(entry, longDate)],
+  ];
+  if (entry.dir) stats.push(['Files', number.format(entry.files)], ['Folders', number.format(entry.dirs)]);
+  if (entry.errors) stats.push(['Read errors', number.format(entry.errors)]);
+  properties($('properties'), stats);
+  updateCollectButton($('collect-item'), entry);
+  $('open-item').hidden = entry.id === view.current.id;
+  $('open-item').replaceChildren(entry.dir ? 'Open folder' : 'Show in folder', icon('open'));
+  dialog.showModal();
+}
+
+$('open-item').onclick = async () => {
+  const entry = inspected;
+  let id = entry.id;
+  if (!entry.dir) {
+    try {
+      const location = await api('view', { id: entry.id, limit: 1, depth: 1 });
+      id = location.ancestors.at(-1).id;
+    } catch {
+      announce('Could not locate this file.');
+      return;
+    }
+    if (!$('details').open || inspected !== entry) return;
+  }
+  $('details').close();
+  $('collection').close();
+  if (!entry.dir && id === view.current.id && !query.search && rows.has(entry.id)) {
+    select(entry);
+    focusRow();
+  } else go(id, entry.id, entry.dir ? undefined : entry.name);
+};
+$('copy-item').onclick = () => copyPaths([inspected]);
+$('collect-item').onclick = () => toggle(inspected);
+
+async function copyPaths(items) {
+  const text = items.map(entry => entry.path).join('\n');
+  try {
+    await navigator.clipboard.writeText(text);
+    announce(items.length === 1 ? 'Path copied' : `${count(items.length, 'path')} copied`);
+  } catch {
+    $('paths').value = text;
+    $('manual').showModal();
+    $('paths').select();
+  }
+}
+
+let collected = [], wanted = new Set(), collectRequest;
+const collectedIds = new Set(), folderPrefixes = [];
+function contains(entry) {
+  return folderPrefixes.some(prefix => entry.path.startsWith(prefix));
+}
+
+function updateCollectButton(button, entry) {
+  const direct = collectedIds.has(entry.id);
+  const included = !direct && contains(entry);
+  const action = direct ? 'Remove from collector' : included ? 'Included in a collected folder' : 'Add to collector';
+  button.setAttribute('aria-label', `${action}: ${entry.name}`);
+  button.setAttribute('aria-pressed', direct);
+  button.classList.toggle('included', included);
+  button.title = action;
+  setIcon(button, direct || included ? 'check' : 'plus');
+  const label = button.querySelector('span');
+  if (label) label.textContent = direct ? 'Collected' : included ? 'Included' : 'Collect';
+}
+
+function toggle(entry) {
+  if (wanted.has(entry.id)) wanted.delete(entry.id);
+  else {
+    if (contains(entry)) return announce('Already included in a collected folder');
+    if (wanted.size === 500) return announce('The collector holds up to 500 items');
+    wanted.add(entry.id);
+  }
+  syncCollection();
+}
+
+async function syncCollection() {
+  collectRequest?.abort();
+  const controller = new AbortController();
+  collectRequest = controller;
+  try {
+    const result = wanted.size ? await api('collect', { ids: [...wanted].join(',') }, controller.signal) : [];
+    if (controller.signal.aborted) return;
+    collected = result;
+    collectedIds.clear();
+    folderPrefixes.length = 0;
+    for (const entry of result) {
+      collectedIds.add(entry.id);
+      if (entry.dir) folderPrefixes.push(entry.id ? `${entry.path}/` : '');
+    }
+  } catch {
+    if (controller.signal.aborted) return;
+    announce('Could not update the collector. Try again.');
+  }
+  wanted = new Set(collectedIds);
+  collectRequest = null;
+  const total = collected.reduce((sum, entry) => sum + entry.bytes, 0);
+  $('review').classList.toggle('has-items', !!collected.length);
+  $('collected-count').hidden = !collected.length;
+  $('collected-count').textContent = number.format(collected.length);
+  $('collected-size').textContent = collected.length ? size(total) : 'Empty';
+  $('collected-size').title = count(total, 'byte');
+  for (const entry of view.items) updateCollectButton(rows.get(entry.id).querySelector('.collect'), entry);
+  updateCollectButton($('collect'), selected);
+  if ($('details').open) updateCollectButton($('collect-item'), inspected);
+  if ($('collection').open) renderCollection();
+}
+
+function renderCollection() {
+  const total = collected.reduce((sum, entry) => sum + entry.bytes, 0);
+  $('summary').textContent = `${count(collected.length, 'item')} · ${size(total)}`;
+  $('summary').title = count(total, 'byte');
+  const list = $('collected');
+  list.replaceChildren();
+  if (!collected.length) list.append(el('p', '', 'Use the + beside a file or folder, or press Space, to collect it here.'));
+  for (const entry of collected) {
+    const row = el('div', 'chosen');
+    const open = el('button', 'open');
+    const label = el('span');
+    label.append(el('span', 'truncate', entry.name), el('small', 'truncate', entry.path));
+    open.append(icon(entry.dir ? 'folder' : 'file'), label, el('span', 'bytes', size(entry.bytes)));
+    open.title = entry.path;
+    open.onclick = () => details(entry);
+    const remove = el('button', 'icon-button');
+    remove.append(icon('close'));
+    remove.title = `Remove ${entry.name} from collector`;
+    remove.setAttribute('aria-label', remove.title);
+    remove.onclick = () => toggle(entry);
+    row.append(open, remove);
+    list.append(row);
+  }
+  $('clear').disabled = $('copy-all').disabled = !collected.length;
+}
+
+$('review').onclick = () => {
+  renderCollection();
+  $('collection').showModal();
+};
+$('clear').onclick = () => {
+  wanted.clear();
+  syncCollection();
+};
+$('copy-all').onclick = () => copyPaths(collected);
+for (const dialog of document.querySelectorAll('dialog')) {
+  dialog.querySelector('.close').onclick = () => dialog.close();
+  dialog.addEventListener('click', event => {
+    if (event.target !== dialog) return;
+    const r = dialog.getBoundingClientRect();
+    if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) dialog.close();
+  });
+}
+
+window.addEventListener('keydown', event => {
+  if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey || document.querySelector('dialog[open]')) return;
+  const key = event.key;
+  const target = event.target;
+  if (target === $('search')) {
+    if (key === 'Escape') {
+      clearSearch();
+      target.blur();
+    } else if (key === 'Enter' || key === 'ArrowDown') {
+      target.blur();
+      load({ keyboard: true, highlight: true });
+    } else return;
+    event.preventDefault();
+    return;
+  }
+  if (target.tagName === 'SELECT') return;
+  if (target.closest('button') && (key === 'Enter' || (key === ' ' && !target.closest('.entry')))) return;
+  if (key === '/') {
+    $('search').focus();
+    $('search').select();
+  } else if (key === '?') $('guide').showModal();
+  else if (!view) return;
+  else if (key === 'Escape' && query.search) clearSearch();
+  else if (key === 'ArrowDown' || key === 'j') move(1);
+  else if (key === 'ArrowUp' || key === 'k') move(-1);
+  else if (key === 'Home') move(-Infinity);
+  else if (key === 'End') move(Infinity);
+  else if (key === 'ArrowLeft' || key === 'Backspace') goUp();
+  else if (key === 'ArrowRight' || key === 'Enter') activate(selected, event.shiftKey);
+  else if (key === '+' || key === '=') depth(query.depth + 1);
+  else if (key === '-') depth(query.depth - 1);
+  else if (key === ' ') toggle(selected);
+  else if (key.toLowerCase() === 'c') $('review').click();
+  else if (key.toLowerCase() === 'i') details(selected);
+  else return;
+  event.preventDefault();
+});
+
+$('toast').hidden = true;
+load();

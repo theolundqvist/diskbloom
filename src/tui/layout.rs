@@ -1,0 +1,1112 @@
+use std::io;
+
+use crossterm::{event::KeyCode, terminal};
+
+use super::chart::{Chart, Geometry, Renderer};
+use super::paint::{
+    BG, COLORS, Canvas, FAINT, GOLD, INK, LINE, MINT, Rect, SUB, split_at_width, tail, width,
+};
+use super::{App, Hit, Mode, Popup};
+use crate::model::Entry;
+
+#[derive(Clone, Copy)]
+pub(super) struct Metrics {
+    pub w: usize,
+    pub h: usize,
+    aspect: f32,
+    cell: f32,
+}
+
+impl Metrics {
+    pub fn read() -> io::Result<Self> {
+        let (cols, rows) = terminal::size()?;
+        let (cell, aspect) = match terminal::window_size() {
+            Ok(s) if s.columns > 0 && s.rows > 0 && s.height > 0 && s.width > 0 => {
+                let w = s.width as f32 / s.columns as f32;
+                let h = s.height as f32 / s.rows as f32;
+                (w.clamp(6.0, 20.0), (h / w).clamp(1.0, 3.2))
+            }
+            _ => (10.0, 2.0),
+        };
+        Ok(Self {
+            w: usize::from(cols).min(512),
+            h: usize::from(rows).min(220),
+            aspect,
+            cell,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Zones {
+    regions: Vec<(Rect, Hit)>,
+    plot: Option<Geometry>,
+}
+
+impl Zones {
+    pub fn reset(&mut self) {
+        self.regions.clear();
+        self.plot = None;
+    }
+
+    fn add(&mut self, x: usize, y: usize, w: usize, action: Hit) {
+        self.regions.push((Rect { x, y, w, h: 1 }, action));
+    }
+
+    fn key(&mut self, x: usize, y: usize, w: usize, key: char) {
+        self.add(x, y, w, Hit::Key(KeyCode::Char(key)));
+    }
+
+    pub fn pick(&self, x: usize, y: usize, chart: &Chart) -> Option<Hit> {
+        self.regions
+            .iter()
+            .rev()
+            .find(|(rect, _)| rect.contains(x, y))
+            .map(|(_, hit)| *hit)
+            .or_else(|| self.plot?.hit(chart, x, y))
+    }
+}
+
+pub(super) struct Layout {
+    screen: Metrics,
+    pad: usize,
+    top: usize,
+    bottom: usize,
+    footer: usize,
+    chart: Option<Rect>,
+    list: Option<Rect>,
+    first: usize,
+    rows: usize,
+    detail: Option<usize>,
+    spacious: bool,
+}
+
+impl Layout {
+    pub fn new(app: &App, screen: Metrics) -> Self {
+        let Metrics { w, h, .. } = screen;
+        let spacious = h >= 32;
+        let pad = if w >= 100 { 3 } else { 1 };
+        let top = match h {
+            0..=13 => 1,
+            14..=24 => 2,
+            25..=31 => 3,
+            _ => 4,
+        };
+        let footer = h.saturating_sub(1 + usize::from(spacious));
+        let bottom = footer.saturating_sub(match h {
+            0..=13 => 1,
+            14..=25 => 2,
+            _ => 3,
+        });
+        let span = w.saturating_sub(2 * pad);
+        let body = Rect {
+            x: pad,
+            y: top,
+            w: span,
+            h: (bottom + 1).saturating_sub(top),
+        };
+        let chart_ok = !app.review && app.popup.is_none() && w >= 28 && h >= 13;
+        let (chart, list) = if chart_ok && app.mode == Mode::Chart {
+            (Some(body), None)
+        } else if chart_ok && app.mode == Mode::Split && app.wide {
+            let mid = (w * 57 / 100).min(w - pad - 33);
+            let gap = if w >= 100 { 3 } else { 2 };
+            let left = Rect {
+                w: mid - pad - gap + 1,
+                ..body
+            };
+            let right = Rect {
+                x: mid + gap,
+                w: w - pad - mid - gap,
+                ..body
+            };
+            (Some(left), Some(right))
+        } else {
+            (None, Some(body))
+        };
+        let detail = (!app.review && (chart.is_some() || h >= 19)).then_some(
+            top + if chart.is_none() {
+                1 + usize::from(spacious)
+            } else {
+                0
+            },
+        );
+        let first = if app.review {
+            top + if spacious {
+                6
+            } else if h >= 15 {
+                4
+            } else {
+                2
+            }
+        } else if let Some(y) = detail {
+            y + if spacious {
+                10
+            } else if h >= 25 {
+                6
+            } else {
+                5
+            }
+        } else {
+            top + 2 + usize::from(h >= 15)
+        };
+        let rows = bottom.saturating_sub(first + usize::from(h >= 22)).max(1);
+        Self {
+            screen,
+            pad,
+            top,
+            bottom,
+            footer,
+            chart,
+            list,
+            first,
+            rows,
+            detail,
+            spacious,
+        }
+    }
+
+    pub fn page(&self) -> usize {
+        self.rows
+    }
+
+    pub fn draw(
+        &self,
+        app: &mut App,
+        c: &mut Canvas,
+        zones: &mut Zones,
+        renderer: &mut Renderer,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        if c.w < 22 || c.h < 8 {
+            renderer.clear(out)?;
+            c.center(0, c.h / 2, c.w, "Resize · Ctrl-C quits", MINT, true);
+            return Ok(());
+        }
+        self.header(app, c);
+        if self.chart.is_none() || app.chart.first().is_none() {
+            renderer.clear(out)?;
+        }
+        if app.popup.is_some() {
+            self.popup(app, c, zones);
+        } else {
+            if !app.review {
+                self.crumbs(app, c, zones);
+            }
+            if let Some(area) = self.chart {
+                self.plot(app, c, zones, area, renderer, out)?;
+            }
+            if let Some(area) = self.list {
+                if self.chart.is_some() {
+                    let x = area.x - if c.w >= 100 { 3 } else { 2 };
+                    for y in self.top..=self.bottom {
+                        c.put(x, y, '│', LINE);
+                    }
+                }
+                if let Some(y) = self.detail {
+                    self.stats(app, c, zones, area, y);
+                }
+                self.list_head(app, c, zones, area);
+                self.items(app, c, zones, area);
+                self.collector(app, c, zones, area);
+            }
+        }
+        self.actions(app, c, zones);
+        Ok(())
+    }
+
+    fn header(&self, app: &App, c: &mut Canvas) {
+        let v = &app.view;
+        let y = usize::from(self.spacious);
+        let x = self.pad;
+        let end = c.w - x;
+        let start = c.title(x, y, 11, "◎ diskbloom", MINT) + if c.w >= 104 { 5 } else { 2 };
+        if c.h >= 14 {
+            c.line(x, y + 1, end - x);
+        }
+        let room = end - start;
+        if let Some((notice, _)) = &app.notice {
+            c.right(end, y, room, notice, MINT);
+            return;
+        }
+        let errors = v.current.errors;
+        let free = bytes(v.available);
+        let cap = bytes(v.capacity);
+        let label = if v.scanning {
+            let spin = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+            let glyph = spin[(v.elapsed_ms / 150) as usize % spin.len()];
+            format!("{glyph} Scanning  {} items", number(v.scanned))
+        } else if errors != 0 {
+            format!("! {} skipped", number(errors))
+        } else if v.capacity == 0 {
+            format!("{} scanned", number(v.scanned))
+        } else if room >= 58 {
+            format!("{free} free  /  {cap}")
+        } else {
+            format!("{free} free")
+        };
+        let color = if v.scanning {
+            MINT
+        } else if errors != 0 {
+            GOLD
+        } else {
+            INK
+        };
+        let right = c.right(end, y, room, &label, color);
+        let used = v.capacity.saturating_sub(v.available);
+        let mut pos = start;
+        if right >= pos + 46 && v.capacity > 0 {
+            pos = c.text(pos, y, 10, "Local disk", INK) + 3;
+        }
+        let size = if v.capacity != 0 {
+            format!("{} used", bytes(used))
+        } else {
+            bytes(v.current.bytes)
+        };
+        if right >= pos + width(&size) + 2 {
+            pos = c.text(pos, y, right - pos, &size, SUB) + 3;
+        }
+        if right <= pos + 9 || v.capacity == 0 {
+            return;
+        }
+        let len = right - pos - 3;
+        let used_cols = (fraction(used, v.capacity) * len as f64).round() as usize;
+        let mut child = 0;
+        let mut accounted = v.chart.first().map_or(0, |e| e.bytes);
+        for col in 0..len {
+            let at = ((col as f64 + 0.5) * v.capacity as f64 / len as f64) as u64;
+            while child < v.chart.len() && accounted < at {
+                child += 1;
+                accounted = accounted.saturating_add(v.chart.get(child).map_or(0, |e| e.bytes));
+            }
+            let color = if col >= used_cols {
+                LINE
+            } else if child < v.chart.len() {
+                COLORS[child % COLORS.len()]
+            } else {
+                MINT.mix(SUB, 0.54)
+            };
+            c.put(pos + col, y, '━', color);
+        }
+    }
+
+    fn crumbs(&self, app: &App, c: &mut Canvas, zones: &mut Zones) {
+        let area = self.chart.or(self.list).unwrap();
+        let y = self.top;
+        let mut x = area.x;
+        let mut end = area.x + area.w;
+        if self.chart.is_none() {
+            let size = bytes(app.view.current.bytes);
+            end = c.right(end, y, area.w / 2, &size, MINT) - 1;
+        } else if area.w >= 31 {
+            let n = app.here.query.depth;
+            let label = if n == 1 {
+                "1 ring".to_owned()
+            } else {
+                format!("{n} rings")
+            };
+            let at = c.right(end, y, 8, &label, SUB);
+            zones.key(at, y, end - at, if n == 6 { '-' } else { '+' });
+            end = at - 2;
+        }
+        if end - x >= 23 {
+            for (key, icon, enabled) in [
+                ('[', '‹', !app.back.is_empty()),
+                (']', '›', !app.future.is_empty()),
+            ] {
+                c.put(x, y, icon, if enabled { MINT } else { FAINT });
+                zones.key(x, y, 2, key);
+                x += 2;
+            }
+            x += 1;
+        }
+        let v = &app.view;
+        if !v.ancestors.is_empty() && end >= x + 7 {
+            c.put(x, y, '↑', MINT);
+            zones.add(x, y, 2, Hit::Up);
+            x += 3;
+        }
+        let mut start = v.ancestors.len();
+        let mut space = (end - x).saturating_sub(width(&v.current.name));
+        while start > 0 {
+            let want = width(&v.ancestors[start - 1].name) + 3;
+            if want > space {
+                break;
+            }
+            space -= want;
+            start -= 1;
+        }
+        if start > 0 && space >= 4 {
+            c.text(x, y, 4, "… › ", FAINT);
+            zones.add(x, y, 2, Hit::Go(0));
+            x += 4;
+        }
+        for node in &v.ancestors[start..] {
+            let next = c.text(x, y, end - x, &node.name, SUB);
+            zones.add(x, y, next - x, Hit::Go(node.id));
+            x = c.text(next, y, 3, " › ", FAINT);
+        }
+        c.title(x, y, end - x, &v.current.name, INK);
+        zones.key(x, y, end - x, 'I');
+    }
+
+    fn plot(
+        &self,
+        app: &App,
+        c: &mut Canvas,
+        zones: &mut Zones,
+        area: Rect,
+        renderer: &mut Renderer,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        let inset = 1 + usize::from(self.spacious);
+        let rect = Rect {
+            y: area.y + inset,
+            h: area.h - inset * 2,
+            ..area
+        };
+        let scale = if app.pixels {
+            self.screen
+                .cell
+                .min(900.0 / (rect.w as f32).min(rect.h as f32 * self.screen.aspect))
+        } else {
+            0.0
+        };
+        let g = Geometry::new(rect, self.screen.aspect, scale, app.chart.visible_depth());
+        let active = app.visible_arc();
+        let color = active.map_or(MINT, |s| app.chart.get(s).color);
+        let current = &app.view.current;
+        let entry = app.selected().unwrap_or(current);
+        let middle = g.rect.y + g.rect.h / 2;
+        let up = if current.id == 0 { "Home" } else { "↑ Up" };
+        let up_color = if app.hover == Some(Hit::Up) {
+            MINT
+        } else {
+            SUB
+        };
+        zones.plot = Some(g);
+        if app.chart.first().is_some() {
+            renderer.draw(c, out, &app.chart, g, active)?;
+            let side = ((g.hole - 0.4) * 2.0) as usize;
+            let label = |c: &mut Canvas, y, n, s: &str, color, bold| {
+                c.center(g.rect.x + (g.rect.w - n) / 2, y, n, s, color, bold);
+            };
+            let size = bytes(current.bytes);
+            label(c, middle, side, &size, INK, true);
+            let offset = if g.rect.h.is_multiple_of(2) { 2.0 } else { 1.5 };
+            let inner = (g.hole - 0.25).powi(2) - (self.screen.aspect * offset).powi(2);
+            if inner > 5.0 {
+                let n = (inner.sqrt() * 2.0) as usize;
+                label(c, middle - 1, n, &current.name, SUB, false);
+                label(c, middle + 1, n, up, up_color, false);
+            }
+        } else {
+            let desc = if app.view.scanning {
+                "Scanning…"
+            } else if current.errors > 0 {
+                "No readable items"
+            } else if app.view.total == 0 && app.here.query.search.is_empty() {
+                "Empty folder"
+            } else {
+                "No allocated items"
+            };
+            c.center(area.x, middle - 1, area.w, &current.name, INK, true);
+            c.center(area.x, middle, area.w, desc, SUB, false);
+            c.center(area.x, middle + 1, area.w, up, up_color, false);
+            zones.add(area.x, middle + 1, area.w, Hit::Up);
+        }
+        let mut path = trail(current, entry);
+        if self.list.is_none() {
+            path.push_str(&format!(
+                "   {}   {}",
+                bytes(entry.bytes),
+                percent(entry.bytes, current.bytes)
+            ));
+        }
+        c.center(
+            area.x,
+            self.bottom,
+            area.w,
+            &tail(&path, area.w),
+            color,
+            true,
+        );
+        zones.key(area.x, self.bottom, area.w, 'i');
+        Ok(())
+    }
+
+    fn stats(&self, app: &App, c: &mut Canvas, zones: &mut Zones, area: Rect, y: usize) {
+        let current = &app.view.current;
+        let entry = app.selected().unwrap_or(current);
+        let slot = app.visible_arc();
+        let parent = slot.map(|s| app.chart.parent(&app.view, s));
+        let color = slot.map_or(MINT, |s| app.chart.get(s).color);
+        let step = if self.spacious { 2 } else { 1 };
+        let x = area.x;
+        let end = x + area.w;
+        let path = trail(current, entry);
+        c.text(x, y, area.w, &tail(&path, area.w), color);
+        zones.key(x, y, area.w, 'i');
+        let size = bytes(entry.bytes);
+        let next = c.title(x, y + step, area.w, &size, INK);
+        let share = if entry.id == current.id {
+            "allocated".to_owned()
+        } else {
+            format!(
+                "{} of {}",
+                percent(entry.bytes, current.bytes),
+                current.name
+            )
+        };
+        c.right(end, y + step, end.saturating_sub(next + 2), &share, SUB);
+        let mut desc = if entry.dir {
+            format!(
+                "{}  ·  {}",
+                count(entry.dirs, "folder"),
+                count(entry.files, "file")
+            )
+        } else {
+            format!("File  ·  {}", modified(entry.modified))
+        };
+        if entry.errors != 0 {
+            desc = format!("{} skipped  ·  {desc}", number(entry.errors));
+        } else if let Some(parent) = parent.filter(|p| p.id != current.id) {
+            let share = format!("{} of {}", percent(entry.bytes, parent.bytes), parent.name);
+            let first = if entry.dir {
+                count(entry.files, "file")
+            } else {
+                "File".to_string()
+            };
+            desc = format!("{first}  ·  {share}");
+        }
+        c.text(
+            x,
+            y + step * 2,
+            area.w,
+            &desc,
+            if entry.errors > 0 { GOLD } else { SUB },
+        );
+        c.line(x, y + step * 3, area.w);
+    }
+
+    fn list_head(&self, app: &App, c: &mut Canvas, zones: &mut Zones, area: Rect) {
+        let x = area.x;
+        let end = x + area.w;
+        if app.review {
+            let total = bytes(collected(app));
+            let stop = c.right(end, self.top, area.w / 2, &total, MINT);
+            c.title(
+                x,
+                self.top,
+                stop - x - 1,
+                &format!("Collector  ·  {}", count(app.marks.len() as u64, "path")),
+                INK,
+            );
+            if self.first >= self.top + 4 {
+                let y = self.top + if self.spacious { 2 } else { 1 };
+                c.text(
+                    x,
+                    y,
+                    area.w,
+                    "Review only  ·  Nested paths count once  ·  No files are changed",
+                    SUB,
+                );
+            }
+            c.line(x, self.first - 1, area.w);
+            return;
+        }
+        let q = &app.here.query;
+        let y = self.first
+            - if self.spacious || (c.h >= 25 && self.detail.is_some()) {
+                2
+            } else {
+                1
+            };
+        if let Some(pos) = app.editing {
+            let start = c.title(x, y, 2, "/ ", MINT);
+            let right = c.right(
+                end,
+                y,
+                8,
+                &format!("{} ×", number(app.view.total as u64)),
+                SUB,
+            );
+            zones.add(right, y, end - right, Hit::Key(KeyCode::Esc));
+            let before = tail(&q.search[..pos], right.saturating_sub(start + 2));
+            let caret = c.text(start, y, width(&before), &before, INK);
+            c.put(caret, y, '▏', MINT);
+            c.text(
+                caret + 1,
+                y,
+                right.saturating_sub(caret + 2),
+                &q.search[pos..],
+                INK,
+            );
+            return;
+        }
+        let sort = q.sort.trim_start_matches('-');
+        let field = match sort {
+            "name" => "Name",
+            "modified" => "Modified",
+            "files" => "Files",
+            _ => "Size",
+        };
+        let arrow = if (sort == "name") ^ q.sort.starts_with('-') {
+            '↑'
+        } else {
+            '↓'
+        };
+        let at = c.right(end - 2, y, 8, field, SUB);
+        c.put(end - 1, y, arrow, MINT);
+        zones.key(at, y, end - at - 2, 's');
+        zones.key(end - 2, y, 2, 'r');
+        let label = if q.search.is_empty() {
+            format!("Contents of {}", app.view.current.name)
+        } else {
+            format!("{} matches  /  {}", number(app.view.total as u64), q.search)
+        };
+        let space = at - x - 1;
+        c.title(
+            x,
+            y,
+            space,
+            &label,
+            if q.search.is_empty() { INK } else { MINT },
+        );
+        zones.key(x, y, space, '/');
+    }
+
+    fn items(&self, app: &App, c: &mut Canvas, zones: &mut Zones, area: Rect) {
+        let n = app.count();
+        if n == 0 {
+            let msg = if app.review {
+                "Space collects a file or folder"
+            } else if !app.here.query.search.is_empty() {
+                "No matches in this folder"
+            } else if app.view.scanning {
+                "Scanning…"
+            } else if app.view.current.errors > 0 {
+                "No readable entries"
+            } else {
+                "This folder is empty"
+            };
+            c.text(area.x, self.first, area.w, msg, SUB);
+            return;
+        }
+        let scroll = n > self.rows;
+        let step = if self.rows >= n.saturating_mul(2) - 1 && c.h >= 23 {
+            2
+        } else {
+            1
+        };
+        let cur = app.cursor();
+        let selected = app.selected().map(|e| e.id);
+        let family = app.arc.map(|slot| app.chart.get(slot).family);
+        let largest = if app.review {
+            app.marks.iter().map(|e| e.bytes).max().unwrap_or(0)
+        } else {
+            app.view
+                .chart
+                .first()
+                .map_or(app.view.current.bytes, |e| e.bytes)
+        };
+        let total = if app.review {
+            collected(app)
+        } else {
+            app.view.current.bytes
+        };
+        let end = area.x + area.w - usize::from(scroll);
+        let full_path = app.review || !app.here.query.search.is_empty();
+        let sort = app.here.query.sort.trim_start_matches('-');
+        for i in cur.top..(cur.top + self.rows).min(n) {
+            let Some(entry) = app.row(i) else { continue };
+            let y = self.first + (i - cur.top) * step;
+            let x = area.x;
+            let color = if app.review {
+                COLORS[i % COLORS.len()]
+            } else {
+                app.chart
+                    .find(entry.id)
+                    .map_or(FAINT, |s| app.chart.get(s).color)
+            };
+            let marked = app.review || app.marks.iter().any(|e| e.id == entry.id);
+            let focused = selected == Some(entry.id) || family == Some(entry.id);
+            if focused {
+                c.shade(x - 1, y, end - x + 2, BG.mix(color, 0.13));
+            }
+            c.put(
+                x,
+                y,
+                if marked { '✓' } else { '■' },
+                if marked { MINT } else { color },
+            );
+            zones.add(x - 1, y, end - x + 2, Hit::Row(i));
+            zones.add(x - 1, y, 3, Hit::Mark(i));
+            let span = end - x;
+            let mut stop = end;
+            if span >= 39 {
+                c.right(stop, y, 6, &percent(entry.bytes, total), SUB);
+                stop -= 7;
+            }
+            c.right(stop, y, 9, &bytes(entry.bytes), INK);
+            stop -= 10;
+            if !app.review && sort == "modified" && span >= 32 {
+                c.right(stop, y, 10, &modified(entry.modified), SUB);
+                stop -= 12;
+            } else if !app.review && sort == "files" && span >= 31 {
+                let value = if entry.dir {
+                    number(entry.files)
+                } else {
+                    "—".to_owned()
+                };
+                c.right(stop, y, 9, &value, SUB);
+                stop -= 10;
+            } else if span >= 28 {
+                let len = (span / 5).min(17);
+                let amount = fraction(entry.bytes, largest) * len as f64;
+                for j in 0..len {
+                    let fill = (amount - j as f64).clamp(0.0, 1.0);
+                    let hue = if j == 0 && entry.bytes > 0 {
+                        color
+                    } else {
+                        LINE.mix(color, fill as f32)
+                    };
+                    c.put(
+                        stop - len + j,
+                        y,
+                        if fill > 0.0 && fill < 0.48 {
+                            '╸'
+                        } else {
+                            '━'
+                        },
+                        hue,
+                    );
+                }
+                stop -= len + 1;
+            }
+            if entry.errors > 0 {
+                c.put(stop - 1, y, '!', GOLD);
+                stop -= 2;
+            }
+            let name = if full_path { &entry.path } else { &entry.name };
+            let len = stop.saturating_sub(x + 2);
+            let name_len = len.saturating_sub(usize::from(entry.dir));
+            let name = if full_path {
+                tail(name, name_len)
+            } else {
+                name.as_str().into()
+            };
+            let next = if focused {
+                c.title(
+                    x + 2,
+                    y,
+                    name_len,
+                    &name,
+                    if color == FAINT { INK } else { color },
+                )
+            } else {
+                c.text(x + 2, y, name_len, &name, INK)
+            };
+            if entry.dir && next < stop {
+                c.put(next, y, '/', if focused { color } else { SUB });
+            }
+        }
+        if scroll {
+            let x = area.x + area.w;
+            let thumb = (self.rows * self.rows / n).max(1);
+            let at = (self.rows - thumb) * cur.top / (n - self.rows);
+            for i in 0..self.rows {
+                let y = self.first + i;
+                c.put(
+                    x,
+                    y,
+                    '┃',
+                    if (at..at + thumb).contains(&i) {
+                        SUB
+                    } else {
+                        LINE
+                    },
+                );
+                zones.add(x, y, 1, Hit::Seek(i * (n - 1) / (self.rows - 1).max(1)));
+            }
+        }
+    }
+
+    fn collector(&self, app: &App, c: &mut Canvas, zones: &mut Zones, area: Rect) {
+        let y = self.bottom;
+        let end = area.x + area.w;
+        if c.h >= 22 {
+            c.line(area.x, y - 1, area.w);
+        }
+        let caption = if app.review { "‹ Back" } else { "Collector" };
+        let start = c.text(
+            area.x,
+            y,
+            area.w,
+            caption,
+            if app.review { MINT } else { SUB },
+        );
+        zones.key(area.x, y, area.w, 'c');
+        let label = if app.review {
+            "Y Copy paths".into()
+        } else if app.marks.is_empty() {
+            "Empty".into()
+        } else {
+            format!("{} · {}", app.marks.len(), bytes(collected(app)))
+        };
+        let stop = c.right(
+            end,
+            y,
+            end.saturating_sub(start + 1),
+            &label,
+            if app.marks.is_empty() { SUB } else { MINT },
+        );
+        if app.review {
+            zones.key(stop, y, end - stop, 'Y');
+        }
+        if app.count() > self.rows && stop > start + 11 {
+            let indicator = format!(
+                "{} / {}",
+                number((app.cursor().index + 1) as u64),
+                number(app.count() as u64)
+            );
+            if width(&indicator) + 2 <= stop - start {
+                c.center(start, y, stop - start, &indicator, FAINT, false);
+            }
+        }
+    }
+
+    fn actions(&self, app: &App, c: &mut Canvas, zones: &mut Zones) {
+        use KeyCode::*;
+        if c.h >= 14 {
+            c.line(self.pad, self.footer - 1, c.w - self.pad * 2);
+        }
+        let actions: &[(&str, &str, KeyCode)] = match &app.popup {
+            Some(Popup::Help) => &[
+                ("Esc", "Close", Esc),
+                ("↑", "Up", Up),
+                ("↓", "Down", Down),
+                ("q", "Quit", Char('q')),
+            ],
+            Some(Popup::Info(_)) => &[
+                ("Esc", "Close", Esc),
+                ("p", "Parent", Char('p')),
+                ("y", "Copy path", Char('y')),
+                ("Space", "Collect", Char(' ')),
+            ],
+            None if app.editing.is_some() => &[
+                ("↵", "Keep", Enter),
+                ("Esc", "Cancel", Esc),
+                ("↑", "Previous", Up),
+                ("↓", "Next", Down),
+            ],
+            None if app.review => &[
+                ("Esc", "Back", Esc),
+                ("↵", "Open", Enter),
+                ("Space", "Remove", Char(' ')),
+                ("Y", "Copy paths", Char('Y')),
+                ("C", "Clear", Char('C')),
+            ],
+            None if app.arc.is_some() => &[
+                ("↵", "Open", Enter),
+                ("←", "Inner", Left),
+                ("→", "Outer", Right),
+                ("Tab", "List", Tab),
+                ("Space", "Collect", Char(' ')),
+                ("i", "Details", Char('i')),
+                ("?", "Help", Char('?')),
+                ("q", "Quit", Char('q')),
+            ],
+            None => &[
+                ("↵", "Open", Enter),
+                ("←", "Up", Left),
+                ("/", "Find", Char('/')),
+                ("Space", "Collect", Char(' ')),
+                ("c", "Review", Char('c')),
+                ("s", "Sort", Char('s')),
+                ("v", "View", Char('v')),
+                ("?", "Help", Char('?')),
+                ("q", "Quit", Char('q')),
+            ],
+        };
+        let y = self.footer;
+        let mut x = self.pad;
+        let gap = if c.w >= 110 {
+            4
+        } else if c.w >= 76 {
+            2
+        } else {
+            1
+        };
+        for &(key, title, action) in actions {
+            let len = width(key) + width(title) + 1;
+            let reserve = if app.popup.is_none() && !app.review && app.editing.is_none() {
+                match action {
+                    Char('?') => gap + 6,
+                    Char('q') => 0,
+                    _ => 12 + gap * 2,
+                }
+            } else {
+                0
+            };
+            if x + len + reserve > c.w - self.pad {
+                continue;
+            }
+            let hit = Hit::Key(action);
+            let color = if app.hover == Some(hit) { INK } else { SUB };
+            let next = c.title(x, y, len, key, MINT) + 1;
+            c.text(next, y, len, title, color);
+            zones.add(x, y, len, hit);
+            x += len + gap;
+        }
+    }
+
+    fn popup(&self, app: &mut App, c: &mut Canvas, zones: &mut Zones) {
+        let span = (c.w - self.pad * 2).min(86);
+        let x = (c.w - span) / 2;
+        let mut lines = Vec::new();
+        let title = match app.popup.as_ref().unwrap() {
+            Popup::Help => {
+                for &(keys, text) in HELP {
+                    lines.push((keys, text.to_owned()));
+                }
+                if super::supports_graphics() {
+                    lines.push(("t", "Toggle pixel graphics / half blocks".to_owned()));
+                }
+                "Keyboard & mouse"
+            }
+            Popup::Info(entry) => {
+                let mut path = entry.path.as_str();
+                while !path.is_empty() {
+                    let (chunk, rest) = split_at_width(path, span);
+                    lines.push(("", chunk.into()));
+                    path = rest;
+                }
+                lines.push(("", String::new()));
+                lines.push((
+                    "Allocated",
+                    format!("{}  ·  {} bytes", bytes(entry.bytes), number(entry.bytes)),
+                ));
+                if entry.dir {
+                    lines.push((
+                        "Contains",
+                        format!(
+                            "{}  ·  {}",
+                            count(entry.dirs, "folder"),
+                            count(entry.files, "file")
+                        ),
+                    ));
+                }
+                lines.push(("Modified", modified(entry.modified)));
+                if entry.id == app.view.current.id {
+                    let state = if app.view.scanning {
+                        "Scanning"
+                    } else {
+                        "Scanned"
+                    };
+                    let elapsed = app.view.elapsed_ms as f64 / 1000.0;
+                    lines.push((
+                        state,
+                        format!("{} items  ·  {elapsed:.2} s", number(app.view.scanned)),
+                    ));
+                }
+                if entry.errors > 0 {
+                    lines.push(("Skipped", number(entry.errors)));
+                }
+                lines.push((
+                    "Collector",
+                    if app.marks.iter().any(|e| e.id == entry.id) {
+                        "Collected"
+                    } else {
+                        "Not collected"
+                    }
+                    .into(),
+                ));
+                if entry.dir {
+                    "Folder details"
+                } else {
+                    "File details"
+                }
+            }
+        };
+        let head = self.top;
+        let start = head + if self.spacious { 2 } else { 1 };
+        let rows = self.bottom + 1 - start;
+        let column = if span >= 50 { 19 } else { 0 };
+        let mut display = Vec::new();
+        for (key, text) in &lines {
+            let mut label = *key;
+            let mut rest = text.as_str();
+            if column == 0 && !label.is_empty() {
+                display.push((label, ""));
+                label = "";
+            }
+            let available = if key.is_empty() { span } else { span - column };
+            loop {
+                let (line, more) = split_at_width(rest, available);
+                display.push((label, line));
+                if more.is_empty() {
+                    break;
+                }
+                label = "";
+                rest = more;
+            }
+        }
+        app.scroll = app.scroll.min(display.len().saturating_sub(rows));
+        c.title(x, head, span - 4, title, INK);
+        c.right(x + span, head, 3, "×", MINT);
+        zones.add(x + span - 3, head, 3, Hit::Key(KeyCode::Esc));
+        if display.len() > rows && span > 36 {
+            c.right(
+                x + span - 4,
+                head,
+                12,
+                &format!("{} / {}", app.scroll + 1, display.len()),
+                SUB,
+            );
+        }
+        for (i, &(key, text)) in display.iter().skip(app.scroll).take(rows).enumerate() {
+            let y = start + i;
+            let col = if key.is_empty() { 0 } else { column };
+            c.title(x, y, if column == 0 { span } else { column }, key, MINT);
+            c.text(
+                x + col,
+                y,
+                span - col,
+                text,
+                if key.is_empty() { INK } else { SUB },
+            );
+        }
+    }
+}
+
+fn trail(base: &Entry, entry: &Entry) -> String {
+    if entry.id == base.id {
+        return base.name.clone();
+    }
+    let path = entry
+        .path
+        .strip_prefix(&base.path)
+        .unwrap_or(&entry.name)
+        .trim_start_matches('/');
+    format!("{} / {}", base.name, path.replace('/', " / "))
+}
+
+fn collected(app: &App) -> u64 {
+    app.marks.iter().map(|e| e.bytes).sum()
+}
+
+fn fraction(value: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        (value as f64 / total as f64).min(1.0)
+    }
+}
+
+fn percent(value: u64, total: u64) -> String {
+    let part = fraction(value, total) * 100.0;
+    if part > 0.0 && part < 0.1 {
+        "<0.1%".to_owned()
+    } else if part > 99.9 && value < total {
+        ">99.9%".to_owned()
+    } else {
+        format!("{part:.1}%")
+    }
+}
+
+fn bytes(value: u64) -> String {
+    let mut size = value as f64;
+    for unit in ["B", "KB", "MB", "GB", "TB", "PB", "EB"] {
+        if size < 999.5 {
+            let precision = usize::from(size < 100.0) + usize::from(size < 10.0);
+            let scale = [1.0, 10.0, 100.0][precision];
+            let rounded = (size * scale).round() / scale;
+            return format!("{rounded} {unit}");
+        }
+        size /= 1000.0;
+    }
+    unreachable!()
+}
+
+fn number(n: u64) -> String {
+    let mut s = n.to_string();
+    let mut at = s.len();
+    while at > 3 {
+        at -= 3;
+        s.insert(at, ',');
+    }
+    s
+}
+
+fn count(n: u64, thing: &str) -> String {
+    format!("{} {thing}{}", number(n), if n == 1 { "" } else { "s" })
+}
+
+fn modified(seconds: u64) -> String {
+    if seconds == 0 {
+        return "Unknown".into();
+    }
+    let time = seconds as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::uninit();
+    // localtime_r initializes the caller-owned tm only on success.
+    let local = unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) };
+    if local.is_null() {
+        return "Unknown".into();
+    }
+    let tm = unsafe { tm.assume_init() };
+    format!(
+        "{:04}-{:02}-{:02}",
+        1900 + tm.tm_year,
+        tm.tm_mon + 1,
+        tm.tm_mday
+    )
+}
+
+const HELP: &[(&str, &str)] = &[
+    (
+        "↑ ↓  or  k j",
+        "Move through entries or around the focused ring",
+    ),
+    ("↵  or  l", "Open a folder or inspect a file"),
+    (
+        "←  or  h",
+        "Parent folder · click the chart center to go up",
+    ),
+    ("[  ]  ~", "Back · forward · scan root"),
+    ("PgUp PgDn  g G", "Page up / down · first / last item"),
+    ("Tab", "Switch between list and rings"),
+    (
+        "← →  on rings",
+        "Step inward / outward · Enter opens any arc",
+    ),
+    ("+  −", "Show more / fewer rings (1–6)"),
+    ("v", "Split · list · chart"),
+    ("/", "Find names in this subtree · Enter keeps the results"),
+    ("Esc", "Clear search, leave rings, or close a panel"),
+    (
+        "s  r",
+        "Sort by size, name, modified, files · reverse order",
+    ),
+    ("i  I  p", "Details · current folder · containing folder"),
+    ("Space", "Collect or uncollect · right-click also works"),
+    ("c  C", "Review paths · clear the collector while reviewing"),
+    (
+        "y  Y",
+        "Request copy of path / collector via terminal OSC 52",
+    ),
+    (
+        "Mouse",
+        "Hover for details · click to open · wheel to scroll",
+    ),
+    ("?  q", "Help · quit"),
+    ("", ""),
+    (
+        "Read only",
+        "Allocated bytes, not file lengths. Nothing is deleted.",
+    ),
+    (
+        "Rings",
+        "Each arc is a share of the current folder. Gaps can be small omitted items or a folder’s own allocation.",
+    ),
+];

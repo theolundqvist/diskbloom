@@ -1,0 +1,112 @@
+use super::{model::Query, scan::Scan};
+use std::fs;
+use std::os::unix::fs::{MetadataExt, symlink};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+fn scan(root: &Path) -> Scan {
+    let scan = Scan::start(root.canonicalize().unwrap()).unwrap();
+    let start = Instant::now();
+    while scan.view(&Query::default()).unwrap().scanning {
+        assert!(start.elapsed() < Duration::from_secs(10), "scan stalled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    scan
+}
+
+#[test]
+fn a_ring_is_a_direct_link_even_beyond_the_initial_depth() {
+    let tmp = tempfile::tempdir().unwrap();
+    let deep = tmp
+        .path()
+        .join("projects/studio/renders/final/night/exports");
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("lake.exr"), [7; 16384]).unwrap();
+    let scan = scan(tmp.path());
+    let home = scan.view(&Query::default()).unwrap();
+    let studio = &home.chart[0].children[0];
+    let view = scan
+        .view(&Query {
+            id: studio.id,
+            ..Query::default()
+        })
+        .unwrap();
+    let exports = &view.chart[0].children[0].children[0].children[0];
+    let last = scan
+        .view(&Query {
+            id: exports.id,
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(last.items[0].name, "lake.exr");
+    assert_eq!(last.ancestors[0].id, home.current.id);
+    assert_eq!(last.ancestors[2].id, studio.id);
+    assert_eq!(last.ancestors.last().unwrap().name, "night");
+    for ids in [[studio.id, exports.id], [exports.id, studio.id]] {
+        let collection = scan.collect(&ids);
+        assert_eq!(collection.len(), 1);
+        assert_eq!(collection[0].id, studio.id);
+    }
+}
+
+#[test]
+fn sparse_files_hard_links_and_symlinks_do_not_inflate_disk_usage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("scan");
+    fs::create_dir(&dir).unwrap();
+    let original = dir.join("original");
+    fs::write(&original, [3; 65536]).unwrap();
+    fs::hard_link(&original, dir.join("alias")).unwrap();
+    let sparse = dir.join("sparse");
+    fs::File::create(&sparse).unwrap().set_len(1 << 30).unwrap();
+    let external = tmp.path().join("outside");
+    fs::create_dir(&external).unwrap();
+    fs::write(external.join("private"), [1; 32768]).unwrap();
+    symlink(&external, dir.join("shortcut")).unwrap();
+    symlink(&dir, dir.join("loop")).unwrap();
+    let scan = scan(&dir);
+    let home = scan.view(&Query::default()).unwrap();
+    let blocks = |p: &Path| fs::symlink_metadata(p).unwrap().blocks() * 512;
+    assert_eq!(
+        home.current.bytes,
+        blocks(&dir)
+            + blocks(&original)
+            + blocks(&sparse)
+            + blocks(&dir.join("shortcut"))
+            + blocks(&dir.join("loop"))
+    );
+    assert_eq!(
+        scan.view(&Query {
+            search: "private".into(),
+            ..Query::default()
+        })
+        .unwrap()
+        .total,
+        0
+    );
+}
+
+#[test]
+fn search_is_scoped_to_the_current_directory_and_paginates_in_sort_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("inside");
+    fs::create_dir_all(dir.join("child")).unwrap();
+    fs::write(tmp.path().join("out.jpg"), [1; 4096]).unwrap();
+    fs::write(dir.join("a.jpg"), [2; 4096]).unwrap();
+    fs::write(dir.join("child/b.JPG"), [3; 4096]).unwrap();
+    let scan = scan(tmp.path());
+    let home = scan.view(&Query::default()).unwrap();
+    let id = home.items.iter().find(|e| e.dir).unwrap().id;
+    let page = scan
+        .view(&Query {
+            id,
+            search: ".jpg".into(),
+            sort: "name".into(),
+            offset: 1,
+            limit: 1,
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.items[0].name, "b.JPG");
+}
