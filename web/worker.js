@@ -6,8 +6,8 @@ function options() {
   let key = new URLSearchParams(location.hash.slice(1)).get('key');
   history.replaceState({ older_than: days }, '', location.pathname);
   try {
-    if (key) sessionStorage.setItem('diskbloom-key', key);
-    else key = sessionStorage.getItem('diskbloom-key');
+    if (key) sessionStorage.setItem('duburst-key', key);
+    else key = sessionStorage.getItem('duburst-key');
   } catch (error) {
     if (error.name !== 'SecurityError' && error.name !== 'QuotaExceededError') throw error;
   }
@@ -16,7 +16,7 @@ function options() {
 
 function connect(host) {
   const { key, days } = options();
-  const worker = new Worker(import.meta.url, { type: 'module', name: 'Diskbloom' });
+  const worker = new Worker(import.meta.url, { type: 'module', name: 'DuBurst' });
   const close = () => worker.terminate();
   let recycle;
   function send(command) {

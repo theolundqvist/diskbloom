@@ -428,7 +428,7 @@ export async function mountTerminal(connect, writeClipboard) {
     client?.close?.();
     dialog.close();
     status.hidden = terminal.hidden = entry.hidden = shortcuts.hidden = true;
-    if (error) exit.querySelector('p').textContent = `Diskbloom could not continue. ${error.message || error}`;
+    if (error) exit.querySelector('p').textContent = `DuBurst could not continue. ${error.message || error}`;
     exit.hidden = false;
     reopen.focus({ preventScroll: true });
   }
@@ -708,7 +708,7 @@ export async function mountTerminal(connect, writeClipboard) {
   reopen.addEventListener('click', () => location.reload());
   dialog.querySelector('button').addEventListener('click', () => dialog.close());
   dialog.addEventListener('close', () => { paths.value = ''; });
-  announce('Loading Diskbloom…');
+  announce('Loading DuBurst…');
   async function open() {
     client = await connect({
       reply, wake, error: finish, reduced: motion.matches,

@@ -67,7 +67,7 @@ impl CheckedRoot {
         let fd = os::open_root(path)?;
         let meta = os::metadata(&fd)?;
         if index_identity(&meta) != identity {
-            return Err(io::Error::other("scan root replaced; reopen Diskbloom"));
+            return Err(io::Error::other("scan root replaced; reopen DuBurst"));
         }
         Ok(Self {
             fd,
@@ -104,7 +104,7 @@ impl Scan {
         });
         let worker = Arc::clone(&shared);
         std::thread::Builder::new()
-            .name("diskbloom-scan".into())
+            .name("duburst-scan".into())
             .spawn(move || {
                 walk::scan(&worker, fd, meta);
                 worker.index.write().unwrap().elapsed = Some(started.elapsed());

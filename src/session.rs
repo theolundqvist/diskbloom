@@ -94,6 +94,7 @@ fn detached(command: &mut Command) -> io::Result<Child> {
 
 fn private_dir() -> io::Result<PathBuf> {
     let uid = unsafe { libc::geteuid() };
+    // Older clients must share the same index sockets, cleanup locks and receipts.
     let dir = PathBuf::from(format!("/tmp/diskbloom-{uid}"));
     match DirBuilder::new().mode(0o700).create(&dir) {
         Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
@@ -331,7 +332,7 @@ impl Store {
     fn refresh(&mut self) -> io::Result<()> {
         if self.next.is_none() && self.current.complete() {
             if self.current.scope(&[], identity(&self.root)?).is_none() {
-                return Err(io::Error::other("scan root replaced; reopen Diskbloom"));
+                return Err(io::Error::other("scan root replaced; reopen DuBurst"));
             }
             let next = Arc::new(Scan::start(self.root.clone())?);
             self.previews.register(&next);

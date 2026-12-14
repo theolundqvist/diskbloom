@@ -298,6 +298,8 @@ impl Layout {
     }
 
     fn header(&self, app: &App, c: &mut Canvas, zones: &mut Zones) {
+        let title = "◎ duburst";
+        let title_width = width(title);
         let v = &app.view;
         let y = usize::from(self.spacious);
         let x = self.pad;
@@ -310,8 +312,8 @@ impl Layout {
             let details = if end - x < 36 { "e More" } else { "e Details" };
             let at = c.right(end, y, end - x, details, color);
             let mut left = x;
-            if at - x >= width(&receipt.message) + 16 {
-                left = c.title(x, y, 11, "◎ diskbloom", MINT) + 3;
+            if at - x >= width(&receipt.message) + title_width + 5 {
+                left = c.title(x, y, title_width, title, MINT) + 3;
             }
             if receipt.success && at - left >= width(&receipt.message) + 3 {
                 c.put(left, y, '✓', MINT);
@@ -322,12 +324,12 @@ impl Layout {
             return;
         }
         if let Some((notice, _)) = &app.notice
-            && width(notice) + 13 > end - x
+            && width(notice) + title_width + 2 > end - x
         {
             c.title(x, y, end - x, notice, MINT);
             return;
         }
-        let start = c.title(x, y, 11, "◎ diskbloom", MINT) + if c.w >= 104 { 5 } else { 2 };
+        let start = c.title(x, y, title_width, title, MINT) + if c.w >= 104 { 5 } else { 2 };
         let room = end - start;
         if let Some((notice, _)) = &app.notice {
             c.right(end, y, room, notice, MINT);
@@ -1984,7 +1986,7 @@ const HELP: &[(&str, &str)] = &[
     ),
     (
         "i  I  p",
-        "Details · current folder · containing folder in Diskbloom",
+        "Details · current folder · containing folder in DuBurst",
     ),
     (
         "o",

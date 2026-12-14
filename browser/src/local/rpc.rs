@@ -46,7 +46,7 @@ fn request<T: DeserializeOwned>(
     preserve: bool,
 ) -> io::Result<T> {
     if post && !writable() {
-        return Err(io::Error::other("Open the full URL printed by Diskbloom"));
+        return Err(io::Error::other("Open the full URL printed by DuBurst"));
     }
     let len = unsafe {
         rpc_request(

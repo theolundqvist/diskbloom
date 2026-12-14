@@ -51,6 +51,7 @@ impl StateFile {
             .filter(|path| path.is_absolute())
             .or_else(|| std::env::home_dir().map(|home| home.join(".local/state")))
             .ok_or_else(|| io::Error::other("no user state directory"))?;
+        // This directory also locks the collector across versions.
         let path = base.join("diskbloom");
         if write {
             DirBuilder::new()

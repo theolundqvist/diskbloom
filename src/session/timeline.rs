@@ -42,7 +42,7 @@ impl Job {
         let progress = viewer.progress.clone();
         let scan = source.clone();
         std::thread::Builder::new()
-            .name("diskbloom-age".into())
+            .name("duburst-age".into())
             .spawn(move || {
                 while let Ok(mut q) = input.recv() {
                     let view = scan.scoped_view_with(scope, &mut q, Some(&mut viewer));

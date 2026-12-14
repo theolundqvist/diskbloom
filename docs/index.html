@@ -4,16 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#0a0c11">
-  <meta name="description" content="Explore disk usage in your terminal or browser on macOS and Linux. Try Diskbloom on a sample disk, filter by last edit and preview cleanup without installing anything.">
+  <meta name="description" content="Explore disk usage in your terminal or browser on macOS and Linux. Try DuBurst on a sample disk, filter by last edit and preview cleanup without installing anything.">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'">
-  <title>Diskbloom · Explore disk usage on macOS and Linux</title>
-  <link rel="canonical" href="https://theolundqvist.github.io/diskbloom/">
+  <title>DuBurst · Explore disk usage on macOS and Linux</title>
+  <link rel="canonical" href="https://theolundqvist.github.io/duburst/">
   <meta property="og:type" content="website">
-  <meta property="og:url" content="https://theolundqvist.github.io/diskbloom/">
-  <meta property="og:title" content="Diskbloom · See what’s filling your disk">
+  <meta property="og:url" content="https://theolundqvist.github.io/duburst/">
+  <meta property="og:title" content="DuBurst · See what’s filling your disk">
   <meta property="og:description" content="A disk explorer for your terminal and browser on macOS and Linux. Try the interactive sample disk.">
-  <meta property="og:image" content="https://theolundqvist.github.io/diskbloom/media/terminal-explore.png">
-  <meta property="og:image:alt" content="Diskbloom’s color-coded disk map and folder list in a terminal">
+  <meta property="og:image" content="https://theolundqvist.github.io/duburst/media/terminal-explore.png">
+  <meta property="og:image:alt" content="DuBurst’s color-coded disk map and folder list in a terminal">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="media/mark.svg">
   <link rel="stylesheet" href="site.css">
@@ -26,11 +26,11 @@
     <symbol id="check" viewBox="0 0 20 20"><path d="M3 10 8 15 17 5"/></symbol>
   </svg>
   <header>
-    <a class="name" href="#home" aria-label="Diskbloom home"><img alt="" width="33" height="33" src="media/mark.svg">diskbloom</a>
+    <a class="name" href="#home" aria-label="DuBurst home"><img alt="" width="33" height="33" src="media/mark.svg">duburst</a>
     <nav>
       <a href="#terminal">Terminal</a>
       <a href="#install">Install<svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 3v14m-6-6 6 6 6-6"/></svg></a>
-      <a href="https://github.com/theolundqvist/diskbloom">GitHub<svg aria-hidden="true"><use href="#external"/></svg></a>
+      <a href="https://github.com/theolundqvist/duburst">GitHub<svg aria-hidden="true"><use href="#external"/></svg></a>
     </nav>
   </header>
   <main>
@@ -47,7 +47,7 @@
             <button id="reset" title="Restore the sample disk"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 9a7 7 0 1 1 1.5 5.3M3 3v6h6"/></svg>Reset</button>
             <a href="demo/" target="_blank" rel="noopener" aria-label="Open the sample disk in a new tab"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 8V3h5m4 0h5v5m0 4v5h-5m-4 0H3v-5"/></svg><span>Expand</span></a>
           </div>
-          <iframe src="demo/" sandbox="allow-scripts" title="Explore the Diskbloom sample disk"></iframe>
+          <iframe src="demo/" sandbox="allow-scripts" title="Explore the DuBurst sample disk"></iframe>
         </div>
       </div>
       <p class="below">Choose a folder to zoom in. Press f to filter by age or t for text graphics. Cleanup is simulated. Reset restores the sample.</p>
@@ -63,11 +63,11 @@
       </div>
       <div class="wall">
         <div class="window">
-          <div class="chrome"><span class="lights" aria-hidden="true"><i></i><i></i><i></i></span><span class="term-path">diskbloom /Studio</span></div>
+          <div class="chrome"><span class="lights" aria-hidden="true"><i></i><i></i><i></i></span><span class="term-path">duburst /Studio</span></div>
           <a id="screenshot" href="media/terminal-explore.png" target="_blank" rel="noopener" title="Open full size">
             <picture>
               <source media="(max-width: 640px)" srcset="media/terminal-explore-mobile.png" width="757" height="802">
-              <img src="media/terminal-explore.png" width="1654" height="910" loading="lazy" alt="Diskbloom in a native terminal: Explore">
+              <img src="media/terminal-explore.png" width="1654" height="910" loading="lazy" alt="DuBurst in a native terminal: Explore">
             </picture>
           </a>
         </div>
@@ -80,29 +80,29 @@
       </div>
     </section>
     <section id="install">
-      <h2>Install Diskbloom</h2>
+      <h2>Install DuBurst</h2>
       <p>One binary for macOS and Linux. Your files stay on your machine.</p>
       <div class="toggles" role="group" aria-label="Install method">
         <button data-method="brew" aria-pressed="true">Homebrew</button>
         <button data-method="cargo" aria-pressed="false">Cargo</button>
       </div>
       <div class="command">
-        <code id="brew">brew install theolundqvist/tap/diskbloom</code>
-        <code id="cargo" hidden>cargo install --locked --git https://github.com/theolundqvist/diskbloom.git</code>
+        <code id="brew">brew install theolundqvist/tap/duburst</code>
+        <code id="cargo" hidden>cargo install --locked --git https://github.com/theolundqvist/duburst.git</code>
       </div>
       <p class="launch">Explore your Downloads folder in the terminal</p>
-      <div class="command"><code>diskbloom ~/Downloads</code></div>
+      <div class="command"><code>duburst ~/Downloads</code></div>
       <p class="launch">Or run this and open the printed link in your browser</p>
-      <div class="command"><code>diskbloom --web ~/Downloads</code></div>
+      <div class="command"><code>duburst --web ~/Downloads</code></div>
       <template id="copy-button"><button aria-label="Copy command" title="Copy command"><svg aria-hidden="true"><use href="#copy"/></svg></button></template>
       <p id="feedback" role="status"></p>
     </section>
   </main>
   <footer>
-    <span>Diskbloom</span>
-    <a href="https://github.com/theolundqvist/diskbloom#readme">Documentation<svg aria-hidden="true"><use href="#external"/></svg></a>
-    <a href="https://github.com/theolundqvist/diskbloom/releases">Releases<svg aria-hidden="true"><use href="#external"/></svg></a>
-    <a href="https://github.com/theolundqvist/diskbloom">GitHub<svg aria-hidden="true"><use href="#external"/></svg></a>
+    <span>DuBurst</span>
+    <a href="https://github.com/theolundqvist/duburst#readme">Documentation<svg aria-hidden="true"><use href="#external"/></svg></a>
+    <a href="https://github.com/theolundqvist/duburst/releases">Releases<svg aria-hidden="true"><use href="#external"/></svg></a>
+    <a href="https://github.com/theolundqvist/duburst">GitHub<svg aria-hidden="true"><use href="#external"/></svg></a>
   </footer>
 </body>
 </html>

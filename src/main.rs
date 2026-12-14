@@ -20,14 +20,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-const HELP: &str = "Diskbloom — explore disk usage and reclaim space
+const HELP: &str = "DuBurst — explore disk usage and reclaim space
 
-Usage: diskbloom [--older-than DAYS] [--fresh] [DIRECTORY]
-       diskbloom --web [--port PORT] [--older-than DAYS] [--fresh] [DIRECTORY]
-       diskbloom inspect [DIRECTORY] [OPTIONS]
-       diskbloom search TEXT [DIRECTORY] [OPTIONS]
-       diskbloom status [DIRECTORY]
-       diskbloom index [DIRECTORY]
+Usage: duburst [--older-than DAYS] [--fresh] [DIRECTORY]
+       duburst --web [--port PORT] [--older-than DAYS] [--fresh] [DIRECTORY]
+       duburst inspect [DIRECTORY] [OPTIONS]
+       duburst search TEXT [DIRECTORY] [OPTIONS]
+       duburst status [DIRECTORY]
+       duburst index [DIRECTORY]
 
   inspect         JSON: direct children, largest first
   search          JSON: recursive name matches in this directory
@@ -80,7 +80,7 @@ fn agent(root: &Path, mode: Mode, q: Query, fresh: bool) -> io::Result<()> {
     let mut state = session.status()?;
     if mode == Mode::Index {
         println!(
-            "Diskbloom  {}  ·  Press Ctrl-C to release the index",
+            "DuBurst  {}  ·  Press Ctrl-C to release the index",
             root.display()
         );
         loop {
@@ -182,7 +182,7 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
                 return Ok(());
             }
             Some("-V" | "--version") => {
-                println!("diskbloom {}", env!("CARGO_PKG_VERSION"));
+                println!("duburst {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             Some("--") => options = false,
@@ -279,7 +279,7 @@ fn main() -> ExitCode {
             if machine {
                 eprintln!("{}", serde_json::json!({"error": error}));
             } else {
-                eprintln!("diskbloom: {error}");
+                eprintln!("duburst: {error}");
             }
             ExitCode::FAILURE
         }

@@ -24,7 +24,7 @@ impl Drop for Browser {
 
 impl Browser {
     fn open(root: &Path) -> Self {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_diskbloom"))
+        let mut process = Command::new(env!("CARGO_BIN_EXE_duburst"))
             .env("XDG_STATE_HOME", root.parent().unwrap().join("state"))
             .args(["--web", "--fresh"])
             .arg(root)
@@ -71,9 +71,9 @@ impl Browser {
         let epoch = if self.epoch.is_empty() {
             String::new()
         } else {
-            format!("X-Diskbloom-Epoch: {}\r\n", self.epoch)
+            format!("X-DuBurst-Epoch: {}\r\n", self.epoch)
         };
-        write!(socket, "{method} /api/{path} HTTP/1.1\r\nHost: {0}\r\nOrigin: http://{0}\r\nX-Diskbloom: 1\r\nX-Diskbloom-Key: {1}\r\n{epoch}Content-Length: 0\r\nConnection: close\r\n\r\n", self.addr, self.key).unwrap();
+        write!(socket, "{method} /api/{path} HTTP/1.1\r\nHost: {0}\r\nOrigin: http://{0}\r\nX-DuBurst: 1\r\nX-DuBurst-Key: {1}\r\n{epoch}Content-Length: 0\r\nConnection: close\r\n\r\n", self.addr, self.key).unwrap();
         let mut reply = String::new();
         socket.read_to_string(&mut reply).unwrap();
         let (head, body) = reply.split_once("\r\n\r\n").unwrap();

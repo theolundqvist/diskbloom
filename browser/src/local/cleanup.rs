@@ -32,7 +32,7 @@ pub(crate) struct Plan {
 impl Preparation {
     pub fn start(scan: &mut Session, ids: &[u32]) -> io::Result<Self> {
         if !rpc::writable() {
-            return Err(io::Error::other("Open the full URL printed by Diskbloom"));
+            return Err(io::Error::other("Open the full URL printed by DuBurst"));
         }
         if ids.is_empty() || ids.len() > super::MAX_IDS || ids.contains(&0) {
             return Err(io::Error::other("Review the collector again"));
@@ -49,7 +49,7 @@ impl Preparation {
             return Ok(None);
         };
         if Duration::from_millis(prepared.countdown_ms) != COUNTDOWN {
-            return Err(io::Error::other("Countdown changed; reload Diskbloom"));
+            return Err(io::Error::other("Countdown changed; reload DuBurst"));
         }
         let expires = Instant::now() + Duration::from_millis(prepared.valid_ms);
         Ok(self.0.take().map(|job| Plan {
