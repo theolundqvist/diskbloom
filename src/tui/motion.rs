@@ -1,5 +1,4 @@
-use super::COUNTDOWN;
-use std::time::Instant;
+use super::{COUNTDOWN, Instant};
 
 #[derive(Default, Copy, Clone, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -40,8 +39,14 @@ impl Motion {
             start: now,
             next: now,
             amount: 0,
+            #[cfg(not(target_arch = "wasm32"))]
             reduced: std::env::var_os("DISKBLOOM_REDUCE_MOTION").is_some(),
+            #[cfg(target_arch = "wasm32")]
+            reduced: unsafe { crate::host::reduced() != 0 },
         }
+    }
+    pub(super) fn reduced(&self) -> bool {
+        self.reduced
     }
     pub fn play(&mut self, phase: Phase, n: u64) {
         self.phase = phase;
@@ -53,7 +58,7 @@ impl Motion {
         self.start.elapsed().as_secs_f32()
     }
     pub fn active(&self) -> bool {
-        !self.reduced
+        !self.reduced()
             && self.time()
                 < match self.phase {
                     Phase::Pick | Phase::Undo => 1.35,

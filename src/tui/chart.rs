@@ -1,6 +1,7 @@
 use std::f32::consts::TAU;
 use std::io::{self, Write};
 
+#[cfg(not(target_arch = "wasm32"))]
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 use super::motion::{Motion, Phase, Wave, ease};
@@ -33,6 +34,7 @@ pub(super) struct Chart {
     current: u32,
     removed: f32,
     wave: Wave,
+    cell_wave: bool,
     palette: std::collections::HashMap<String, Color>,
 }
 
@@ -156,10 +158,12 @@ impl Chart {
 
     pub(super) fn animate(&mut self, m: &Motion) {
         let w = m.wave();
-        if self.wave == w {
+        let cell_wave = w.phase != Phase::Still && !m.reduced();
+        if self.wave == w && self.cell_wave == cell_wave {
             return;
         }
         self.wave = w;
+        self.cell_wave = cell_wave;
         self.revision = self.revision.wrapping_add(1);
         if w.phase == Phase::Done {
             let t = ease((w.t - 0.18) / 0.82);
@@ -311,6 +315,8 @@ impl Geometry {
     }
 }
 
+const QUADRANTS: [char; 4] = ['▘', '▝', '▖', '▗'];
+
 struct Drawing<'a> {
     chart: &'a Chart,
     geometry: Geometry,
@@ -319,7 +325,22 @@ struct Drawing<'a> {
     aa: f32,
 }
 
-impl Drawing<'_> {
+impl<'a> Drawing<'a> {
+    fn new(chart: &'a Chart, geometry: Geometry, active: Option<Slot>) -> Self {
+        let (gap, aa) = if geometry.pixel_scale > 0.0 {
+            (0.125, 1.0 / geometry.pixel_scale)
+        } else {
+            (0.12_f32.min(geometry.band * 0.055), 0.86)
+        };
+        Self {
+            chart,
+            geometry,
+            active,
+            gap,
+            aa,
+        }
+    }
+
     fn sample(&self, x: f32, y: f32) -> Color {
         let g = self.geometry;
         let Some((slot, r, angle)) = g.lookup(self.chart, x, y) else {
@@ -468,7 +489,7 @@ impl Drawing<'_> {
             fit(['▏', '▎', '▍', '▌', '▋', '▊', '▉'][i], left, n);
             fit(['▁', '▂', '▃', '▄', '▅', '▆', '▇'][i], bottom, n);
         }
-        for (ch, color) in ['▘', '▝', '▖', '▗'].into_iter().zip(corners) {
+        for (ch, color) in QUADRANTS.into_iter().zip(corners) {
             fit(ch, color, 16);
         }
         best
@@ -485,29 +506,165 @@ impl Drawing<'_> {
         }
     }
 
-    fn image(&self, out: &mut Vec<u8>) -> io::Result<()> {
+    fn cell_strength(&self, x: f32, y: f32) -> f32 {
+        let Wave { phase, t } = self.chart.wave;
         let g = self.geometry;
+        let depth = (x.hypot(y) - g.hole) / (g.radius - g.hole);
+        let crest = |center: f32| ease((0.28 - (center - depth).abs()) / 0.11);
+        let (selected, rest) = match phase {
+            Phase::Pick => (crest(t * 1.48 - 0.24), 0.0),
+            Phase::Undo => (crest(1.24 - t * 1.48), 0.0),
+            Phase::Review => (ease((1.5 * t - 0.2 - depth) * 6.0), 0.0),
+            Phase::Drain => (1.0, 0.0),
+            Phase::Cancel => (ease((1.5 * (1.0 - t) - 0.2 - depth) * 6.0), 0.0),
+            Phase::Done => (ease((0.48 - t) * 5.0), crest(t * 1.58 - 0.29)),
+            Phase::Still => return 0.0,
+        };
+        if selected == rest {
+            return rest;
+        }
+        // Sample near the corners too so a narrow sector can light its cell.
+        let touches = |dx, dy| {
+            g.lookup(self.chart, x + dx, y + dy * g.aspect)
+                .is_some_and(|(slot, _, _)| self.chart.get(slot).selected)
+        };
+        if touches(0.0, 0.0)
+            || touches(-0.45, -0.43)
+            || touches(-0.45, 0.43)
+            || touches(0.45, -0.43)
+            || touches(0.45, 0.43)
+        {
+            selected
+        } else {
+            rest
+        }
+    }
+}
+
+fn block_pixel((ch, fg, bg): (char, Color, Color), x: f32, y: f32, w: f32, h: f32) -> Color {
+    let coverage = match ch {
+        ' ' => return bg,
+        '▁'..='▇' => y + 1.0 - h * (0x2588 - ch as u32) as f32 / 8.0,
+        '▉'..='▏' => w * (0x2590 - ch as u32) as f32 / 8.0 - x,
+        _ => {
+            let i = usize::from(y >= h * 0.5) * 2 + usize::from(x >= w * 0.5);
+            return if QUADRANTS[i] == ch { fg } else { bg };
+        }
+    };
+    bg.mix(fg, coverage.clamp(0.0, 1.0))
+}
+
+const CHANNELS: usize = if cfg!(target_arch = "wasm32") { 4 } else { 3 };
+
+#[derive(Default)]
+struct Image {
+    pixels: Vec<[u8; CHANNELS]>,
+    width: usize,
+    height: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    png: Vec<u8>,
+}
+
+impl Image {
+    fn render(&mut self, drawing: &Drawing<'_>) {
+        let g = drawing.geometry;
         let rect = g.rect;
-        let w = (rect.w as f32 * g.pixel_scale).round() as u32;
-        let h = (rect.h as f32 * g.aspect * g.pixel_scale).round() as u32;
+        let w = (rect.w as f32 * g.pixel_scale).round() as usize;
+        let h = (rect.h as f32 * g.aspect * g.pixel_scale).round() as usize;
+        self.width = w;
+        self.height = h;
+        self.pixels.resize(w * h, [255; CHANNELS]);
         let dx = rect.w as f32 / w as f32;
         let dy = rect.h as f32 / h as f32;
-        let mut pixels = Vec::with_capacity((w * h * 3) as usize);
-        for row in 0..h {
-            for col in 0..w {
-                let (x, y) = g.point((col as f32 + 0.5) * dx, (row as f32 + 0.5) * dy);
-                let Color(r, g, b) = self.sample(x, y);
-                pixels.extend_from_slice(&[r, g, b]);
+        let sharp = |col: usize, row: usize| {
+            let (x, y) = g.point((col as f32 + 0.5) * dx, (row as f32 + 0.5) * dy);
+            drawing.sample(x, y)
+        };
+        let rgb = |pixel: &mut [u8; CHANNELS], Color(r, g, b)| {
+            pixel[0] = r;
+            pixel[1] = g;
+            pixel[2] = b;
+        };
+        if !drawing.chart.cell_wave {
+            for (row, line) in self.pixels.chunks_exact_mut(w).enumerate() {
+                for (col, pixel) in line.iter_mut().enumerate() {
+                    rgb(pixel, sharp(col, row));
+                }
+            }
+            return;
+        }
+
+        let text = Drawing::new(
+            drawing.chart,
+            Geometry {
+                pixel_scale: 0.0,
+                ..g
+            },
+            drawing.active,
+        );
+        for row in 0..rect.h {
+            let y0 = row * h / rect.h;
+            let y1 = (row + 1) * h / rect.h;
+            for col in 0..rect.w {
+                let x0 = col * w / rect.w;
+                let x1 = (col + 1) * w / rect.w;
+                let (x, y) = g.point(col as f32 + 0.5, row as f32 + 0.5);
+                let strength = drawing.cell_strength(x, y);
+                let tile = (strength > 0.0).then(|| text.block(x, y));
+                for py in y0..y1 {
+                    let line = &mut self.pixels[py * w + x0..py * w + x1];
+                    for (u, pixel) in line.iter_mut().enumerate() {
+                        let color = if let Some(block) = tile {
+                            let cell = block_pixel(
+                                block,
+                                u as f32,
+                                (py - y0) as f32,
+                                (x1 - x0) as f32,
+                                (y1 - y0) as f32,
+                            );
+                            if strength >= 1.0 {
+                                cell
+                            } else {
+                                sharp(x0 + u, py).mix(cell, strength)
+                            }
+                        } else {
+                            sharp(x0 + u, py)
+                        };
+                        rgb(pixel, color);
+                    }
+                }
             }
         }
-        let mut png = Vec::new();
-        let mut encoder = png::Encoder::new(&mut png, w, h);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn present(&self, rect: Rect) {
+        // The host reads RGBA in place before the next render can resize it.
+        unsafe {
+            crate::host::pixels(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                self.pixels.as_flattened().as_ptr(),
+                self.width,
+                self.height,
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn present(&mut self, rect: Rect, out: &mut Vec<u8>) -> io::Result<()> {
+        self.png.clear();
+        let mut encoder = png::Encoder::new(&mut self.png, self.width as u32, self.height as u32);
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
         encoder.set_filter(png::Filter::NoFilter);
         let mut writer = encoder.write_header().map_err(io::Error::other)?;
-        writer.write_image_data(&pixels).map_err(io::Error::other)?;
+        writer
+            .write_image_data(self.pixels.as_flattened())
+            .map_err(io::Error::other)?;
         writer.finish().map_err(io::Error::other)?;
 
         write!(
@@ -519,7 +676,7 @@ impl Drawing<'_> {
             rect.w,
             rect.h
         )?;
-        let mut chunks = png.chunks(3072).peekable();
+        let mut chunks = self.png.chunks(3072).peekable();
         let mut buf = [0; 4096];
         while let Some(chunk) = chunks.next() {
             let more = chunks.peek().is_some();
@@ -541,14 +698,14 @@ impl Drawing<'_> {
 pub(super) struct Renderer {
     last: Option<(usize, Geometry, Option<Slot>, bool)>,
     blocks: Vec<(char, Color, Color)>,
-    placed: bool,
+    image: Image,
 }
 
 impl Renderer {
-    pub fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
-        if self.placed {
-            write!(out, "\x1b_Ga=d,d=I,i={},q=2\x1b\\", std::process::id())?;
-            self.placed = false;
+    pub fn clear(&mut self, _out: &mut impl Write) -> io::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.last.is_some_and(|(_, g, _, _)| g.pixel_scale > 0.0) {
+            write!(_out, "\x1b_Ga=d,d=I,i={},q=2\x1b\\", std::process::id())?;
         }
         self.last = None;
         Ok(())
@@ -571,33 +728,21 @@ impl Renderer {
         let pixels = geometry.pixel_scale > 0.0;
         if self.last != Some(key) {
             self.clear(out)?;
-            let gap = if pixels {
-                0.125
-            } else {
-                0.12_f32.min(geometry.band * 0.055)
-            };
-            let aa = if pixels {
-                1.0 / geometry.pixel_scale
-            } else {
-                0.86
-            };
-            let drawing = Drawing {
-                chart,
-                geometry,
-                active,
-                gap,
-                aa,
-            };
+            let drawing = Drawing::new(chart, geometry, active);
             if pixels {
-                drawing.image(out)?;
-                self.placed = true;
+                self.image.render(&drawing);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.image.present(geometry.rect, out)?;
             } else {
                 drawing.blocks(&mut self.blocks);
             }
             self.last = Some(key);
         }
-        if !pixels {
-            let rect = geometry.rect;
+        let rect = geometry.rect;
+        if pixels {
+            #[cfg(target_arch = "wasm32")]
+            self.image.present(rect);
+        } else {
             for (i, &(ch, fg, bg)) in self.blocks.iter().enumerate() {
                 canvas.block(rect.x + i % rect.w, rect.y + i / rect.w, ch, fg, bg);
             }

@@ -10,7 +10,8 @@ use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const SCRIPT: &str = "text/javascript; charset=utf-8";
 
 fn header(key: &str, value: &str) -> Header {
     Header::from_bytes(key, value).unwrap()
@@ -132,6 +133,24 @@ fn folder(scan: &mut Session, path: &str) -> io::Result<u32> {
     Ok(0)
 }
 
+fn lookup(query: &str) -> Option<Vec<Vec<u8>>> {
+    let paths = serde_urlencoded::from_str::<Vec<(String, String)>>(query).ok()?;
+    if !(1..=500).contains(&paths.len()) {
+        return None;
+    }
+    paths
+        .into_iter()
+        .map(|(key, path)| {
+            (key == "path"
+                && !path.contains(['\\', '\0'])
+                && Path::new(&path)
+                    .components()
+                    .all(|p| matches!(p, Component::Normal(_))))
+            .then(|| path.into_bytes())
+        })
+        .collect()
+}
+
 fn value<'a>(request: &'a Request, key: &'static str) -> Option<&'a str> {
     let mut headers = request.headers().iter().filter(|h| h.field.equiv(key));
     let header = headers.next()?;
@@ -166,14 +185,55 @@ struct Browser {
     epoch: String,
     revisions: HashMap<String, u64>,
     previews: VecDeque<(Request, Query)>,
+    cached_preview: Option<(String, u64)>,
     poll_at: Instant,
     checking: Option<(Request, Preparation)>,
     pending: Option<(String, Plan)>,
+    reviewer: Option<(String, u64)>,
     running: bool,
     refreshing: bool,
 }
 
 impl Browser {
+    fn latest(&mut self, scan: &mut Session) -> io::Result<State> {
+        let epoch = nonce()?;
+        let state = scan.latest()?;
+        self.epoch = epoch;
+        self.revisions.clear();
+        self.cached_preview = None;
+        for (request, _) in self.previews.drain(..) {
+            let _ = fail(request, 409, "Reload the explorer to use the current index");
+        }
+        Ok(state)
+    }
+
+    fn busy(&self) -> bool {
+        self.running || self.checking.is_some() || self.pending.is_some()
+    }
+
+    fn status(&mut self, scan: &mut Session, request: Request) -> io::Result<()> {
+        self.running = matches!(scan.cleanup_status()?, Status::Running);
+        let mut state = scan.status()?;
+        if state == State::Updated {
+            if self.busy() {
+                state = State::Refreshing;
+            } else if value(&request, "X-Diskbloom-Epoch").is_none() {
+                state = self.latest(scan)?;
+            }
+        }
+        self.refreshing = matches!(state, State::Refreshing | State::Updated);
+        json(
+            request,
+            &serde_json::json!({
+                "epoch": self.epoch,
+                "state": state,
+                "as_of": scan.as_of(),
+                "manager": crate::desktop::manager(),
+                "busy": self.busy(),
+            }),
+        )
+    }
+
     fn view(&self, request: Request, view: Option<&View>) -> io::Result<()> {
         let Some(view) = view else {
             return fail(request, 404, "Unknown directory");
@@ -200,6 +260,16 @@ impl Browser {
         };
         if owner.is_none() && query.is_none() {
             return fail(request, 400, "Expected a preview revision");
+        }
+        if query.is_none()
+            && let Some((writer, seq)) = owner
+            && self
+                .cached_preview
+                .as_ref()
+                .is_some_and(|(client, last)| writer == client && seq == *last)
+        {
+            scan.cancel_timeline()?;
+            self.cached_preview = None;
         }
         if let Some((writer, seq)) = owner
             && let Some((index, last)) = self.previews.iter().enumerate().find_map(|(i, (r, _))| {
@@ -250,6 +320,7 @@ impl Browser {
         if Instant::now() < self.poll_at {
             return Ok(());
         }
+        self.cached_preview = None;
         match scan.timeline(query) {
             Ok(TimelinePreview::Pending(_)) => {
                 self.poll_at = Instant::now() + Duration::from_millis(16);
@@ -257,6 +328,9 @@ impl Browser {
             }
             Ok(TimelinePreview::Ready(view)) => {
                 let (request, _) = self.previews.pop_front().unwrap();
+                if let Ok(Some((writer, seq))) = revision(&request) {
+                    self.cached_preview = Some((writer.to_owned(), seq));
+                }
                 self.view(request, view.as_deref())
             }
             Err(e) => {
@@ -267,6 +341,7 @@ impl Browser {
     }
 
     fn cancel_review(&mut self) {
+        self.reviewer = None;
         self.pending = None;
         if let Some((request, _)) = self.checking.take() {
             let _ = fail(request, 409, "Review the collector again");
@@ -293,6 +368,7 @@ impl Browser {
             &serde_json::json!({
                 "ticket": ticket,
                 "countdown_ms": COUNTDOWN.as_millis(),
+                "valid_ms": plan.expires.saturating_duration_since(Instant::now()).as_millis(),
                 "review": plan.review,
             }),
         )?;
@@ -337,20 +413,20 @@ fn handle(
         }
         return json(request, &status);
     }
-    if browser.refreshing
-        && !browser.running
-        && path.starts_with("/api/")
-        && browser.pending.is_none()
-        && browser.checking.is_none()
+    if path == "/api/status" && request.method() == &Method::Get && get("X-Diskbloom") == Some("1")
     {
+        if !query.is_empty() {
+            return fail(request, 400, "Unexpected query");
+        }
+        return browser.status(scan, request);
+    }
+    // Keep the map pinned through receipt acknowledgement; the UI rebinds after reflow.
+    let pinned = path == "/api/refresh"
+        || (get("X-Diskbloom-Pinned") == Some("1") && get("X-Diskbloom-Epoch").is_some());
+    if browser.refreshing && !browser.busy() && path.starts_with("/api/") && !pinned {
         match scan.status()? {
             State::Updated => {
-                browser.refreshing = scan.latest()? == State::Refreshing;
-                browser.epoch = nonce()?;
-                browser.revisions.clear();
-                for (request, _) in browser.previews.drain(..) {
-                    let _ = fail(request, 409, "Reload the explorer to use the current index");
-                }
+                browser.refreshing = browser.latest(scan)? == State::Refreshing;
             }
             State::Ready => browser.refreshing = false,
             _ => {}
@@ -358,7 +434,10 @@ fn handle(
     }
     let epoch = &browser.epoch;
     if request.method() == &Method::Get
-        && matches!(path, "/api/view" | "/api/saved" | "/api/collect")
+        && matches!(
+            path,
+            "/api/view" | "/api/saved" | "/api/collect" | "/api/lookup"
+        )
         && get("X-Diskbloom-Epoch").is_some_and(|e| e != epoch)
     {
         return fail(request, 409, "Reload the explorer to use the current index");
@@ -367,7 +446,9 @@ fn handle(
         && matches!(
             path,
             "/api/saved"
+                | "/api/refresh"
                 | "/api/prepare"
+                | "/api/cancel-prepare"
                 | "/api/confirm"
                 | "/api/delete"
                 | "/api/ack"
@@ -402,8 +483,37 @@ fn handle(
                 Err(error) => fail(request, 422, &error.to_string()),
             };
         }
+        if path == "/api/cancel-prepare" {
+            let Ok(Some((writer, seq))) = revision(&request) else {
+                return fail(request, 400, "Expected a review revision");
+            };
+            if !query.is_empty() {
+                return fail(request, 400, "Unexpected query");
+            }
+            let last = browser.revisions.entry(writer.to_owned()).or_default();
+            *last = (*last).max(seq);
+            if browser
+                .reviewer
+                .as_ref()
+                .is_some_and(|(owner, rev)| owner == writer && *rev == seq)
+            {
+                browser.cancel_review();
+            }
+            return json(request, &serde_json::json!({}));
+        }
         if matches!(scan.cleanup_status()?, Status::Running) {
             return fail(request, 423, "Cleanup already in progress");
+        }
+        if path == "/api/refresh" {
+            if !query.is_empty() {
+                return fail(request, 400, "Unexpected query");
+            }
+            if browser.pending.is_some() || browser.checking.is_some() {
+                return fail(request, 423, "Finish reviewing the collector first");
+            }
+            let state = scan.refresh()?;
+            browser.refreshing = matches!(state, State::Refreshing | State::Updated);
+            return json(request, &state);
         }
         if matches!(path, "/api/confirm" | "/api/delete") {
             let Ok(input) = serde_urlencoded::from_str::<Confirmation>(query) else {
@@ -440,22 +550,29 @@ fn handle(
         let Some(ids) = saved_ids(query) else {
             return fail(request, 400, "Expected up to 500 item IDs");
         };
+        if let Some((key, seq)) = writer
+            && browser.revisions.get(key).is_some_and(|last| *last >= seq)
+        {
+            if path == "/api/prepare" {
+                return fail(request, 412, "Review superseded");
+            }
+            return match scan.saved() {
+                Ok(items) => json(request, &items),
+                Err(_) => fail(request, 500, "Could not read the collector"),
+            };
+        }
         if path == "/api/prepare" {
             browser.cancel_review();
+            if let Some((key, seq)) = writer {
+                browser.revisions.insert(key.to_owned(), seq);
+                browser.reviewer = Some((key.to_owned(), seq));
+            }
             let checking = match Preparation::start(scan, &ids) {
                 Ok(p) => p,
                 Err(e) => return fail(request, 422, &e.to_string()),
             };
             browser.checking = Some((request, checking));
             return Ok(());
-        }
-        if let Some((key, seq)) = writer
-            && browser.revisions.get(key).is_some_and(|last| *last >= seq)
-        {
-            return match scan.saved() {
-                Ok(items) => json(request, &items),
-                Err(_) => fail(request, 500, "Could not read the collector"),
-            };
         }
         let saved = match get("X-Diskbloom-Preserve-Pending") {
             Some("1") => scan.save_visible(ids),
@@ -486,17 +603,38 @@ fn handle(
             "text/html; charset=utf-8",
             include_bytes!("../web/index.html"),
         ),
-        "/app.js" => send(
-            request,
-            200,
-            "text/javascript; charset=utf-8",
-            include_bytes!("../web/app.js"),
-        ),
+        "/app.js" => send(request, 200, SCRIPT, include_bytes!("../docs/demo/app.js")),
         "/style.css" => send(
             request,
             200,
             "text/css; charset=utf-8",
-            include_bytes!("../web/style.css"),
+            include_bytes!("../docs/demo/style.css"),
+        ),
+        "/regular.woff2" => send(
+            request,
+            200,
+            "font/woff2",
+            include_bytes!("../docs/demo/regular.woff2"),
+        ),
+        "/bold.woff2" => send(
+            request,
+            200,
+            "font/woff2",
+            include_bytes!("../docs/demo/bold.woff2"),
+        ),
+        "/font-license.txt" => send(
+            request,
+            200,
+            "text/plain; charset=utf-8",
+            include_bytes!("../docs/demo/font-license.txt"),
+        ),
+        "/worker.js" => send(request, 200, SCRIPT, include_bytes!("../web/worker.js")),
+        "/rpc.js" => send(request, 200, SCRIPT, include_bytes!("../web/rpc.js")),
+        "/browser.wasm" => send(
+            request,
+            200,
+            "application/wasm",
+            include_bytes!("../web/browser.wasm"),
         ),
         "/favicon.ico" => send(request, 204, "image/x-icon", &[]),
         _ if get("X-Diskbloom") != Some("1") => fail(request, 403, "Use the local explorer"),
@@ -508,6 +646,19 @@ fn handle(
                 Ok(id) => json(request, &serde_json::json!({ "id": id, "epoch": epoch })),
                 Err(_) => fail(request, 400, "Unknown folder in this map"),
             }
+        }
+        "/api/lookup" => {
+            if get("X-Diskbloom-Epoch") != Some(epoch.as_str()) {
+                return fail(request, 409, "Reload the explorer to use the current index");
+            }
+            let Some(paths) = lookup(query) else {
+                return fail(
+                    request,
+                    400,
+                    "Expected up to 500 relative paths in this map",
+                );
+            };
+            json(request, &scan.resolve(paths)?)
         }
         "/api/cancel-timeline" => browser.preview(scan, request, None),
         "/api/view" => {
@@ -555,9 +706,11 @@ pub fn serve(mut scan: Session, port: u16, older_than: Option<u32>) -> io::Resul
         epoch: nonce()?,
         revisions: HashMap::new(),
         previews: VecDeque::new(),
+        cached_preview: None,
         poll_at: Instant::now(),
         checking: None,
         pending: None,
+        reviewer: None,
         running: false,
         refreshing: matches!(scan.status()?, State::Refreshing | State::Updated),
     };

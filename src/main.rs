@@ -262,7 +262,7 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
         }
         web::serve(scan, port.unwrap_or(0), q.older_than)
     } else {
-        tui::run(&mut scan, q.older_than)
+        tui::run(scan, q.older_than)
     }
     .map_err(|e| e.to_string())
 }

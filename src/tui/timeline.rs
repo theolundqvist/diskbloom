@@ -1,9 +1,10 @@
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
-
-use super::{App, Cursor, Hit, State, Status, Zones};
+use super::{
+    App, Cursor, Hit, Instant, KeyCode, MouseButton, MouseEvent, MouseEventKind, State, Status,
+    Zones,
+};
 use crate::model::{Query, View};
 use crate::session::TimelinePreview;
 
@@ -61,7 +62,7 @@ impl Timeline {
     }
 }
 
-impl App<'_> {
+impl App {
     pub(super) fn open_timeline(&mut self) {
         self.finish_reflow();
         let q = &self.here.query;

@@ -1,6 +1,9 @@
 use std::io;
 
-use crossterm::{event::KeyCode, terminal};
+#[cfg(target_arch = "wasm32")]
+use crate::localtime as timestamp;
+#[cfg(not(target_arch = "wasm32"))]
+use crossterm::terminal;
 
 use super::COUNTDOWN;
 use super::chart::{Geometry, Renderer};
@@ -8,13 +11,13 @@ use super::motion::{Phase, ease};
 use super::paint::{
     BG, COLORS, Canvas, Color, FAINT, GOLD, INK, LINE, MINT, Rect, SUB, split_at_width, tail, width,
 };
-use super::{App, Hit, Mode, Popup};
+use super::{App, Hit, KeyCode, Mode, Popup, SAMPLE, bytes};
 use crate::model::Entry;
 
 const RED: Color = Color(255, 112, 121);
 pub(super) const MAX_HEIGHT: usize = 220;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Metrics {
     pub w: usize,
     pub h: usize,
@@ -23,6 +26,25 @@ pub(super) struct Metrics {
 }
 
 impl Metrics {
+    pub fn visible(self) -> bool {
+        self.w >= 22 && self.h >= 8
+    }
+
+    pub fn wide(self) -> bool {
+        self.w >= 72 && self.h >= 17
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn browser(cols: usize, rows: usize, aspect: f32, cell: f32) -> Self {
+        Self {
+            w: cols.min(512),
+            h: rows.min(MAX_HEIGHT),
+            aspect: aspect.clamp(1.0, 3.2),
+            cell: cell.clamp(4.0, 36.0),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn read() -> io::Result<Self> {
         let (cols, rows) = terminal::size()?;
         let (cell, aspect) = match terminal::window_size() {
@@ -215,7 +237,7 @@ impl Layout {
         renderer: &mut Renderer,
         out: &mut Vec<u8>,
     ) -> io::Result<()> {
-        if c.w < 22 || c.h < 8 {
+        if !self.screen.visible() {
             renderer.clear(out)?;
             c.center(0, c.h / 2, c.w, "Resize · Ctrl-C quits", MINT, true);
             return Ok(());
@@ -347,7 +369,8 @@ impl Layout {
         let used = v.capacity.saturating_sub(v.available);
         let mut pos = start;
         if right >= pos + 46 && v.capacity > 0 {
-            pos = c.text(pos, y, 10, "Local disk", INK) + 3;
+            let disk = if SAMPLE { "Sample disk" } else { "Local disk" };
+            pos = c.text(pos, y, disk.len(), disk, INK) + 3;
         }
         let size = if v.capacity != 0 {
             format!("{} used", bytes(used))
@@ -1203,10 +1226,14 @@ impl Layout {
             } else {
                 format!("Deleting in {}", m.seconds())
             }
-        } else if short {
-            "Delete forever?".to_string()
         } else {
-            "Delete permanently?".to_string()
+            match (SAMPLE, short) {
+                (true, true) => "Delete sample?",
+                (true, false) => "Delete sample items?",
+                (false, true) => "Delete forever?",
+                (false, false) => "Delete permanently?",
+            }
+            .to_owned()
         };
         let title_color = BG.mix(color, 0.5 + 0.5 * fade);
         c.title(left, head, space, &title, title_color);
@@ -1487,6 +1514,8 @@ impl Layout {
         };
         let backspace = if c.w < 28 { "⌫" } else { "Backspace" };
         let manager = app.manager.unwrap_or_default();
+        let copy = if SAMPLE { "Select path" } else { "Copy path" };
+        let copy_all = if SAMPLE { "Select paths" } else { "Copy paths" };
         let escape = if !app.here.query.search.is_empty() {
             "Clear search"
         } else if app.here.query.older_than.is_some() {
@@ -1505,7 +1534,7 @@ impl Layout {
             Some(Popup::Info(_)) => &[
                 ("Esc", "Close", Esc),
                 ("p", "Parent", Char('p')),
-                ("y", "Copy path", Char('y')),
+                ("y", copy, Char('y')),
                 ("o", manager, Char('o')),
                 (
                     "Backspace",
@@ -1534,7 +1563,7 @@ impl Layout {
                 (backspace, "Remove", Backspace),
                 ("Esc", "Back", Esc),
                 ("↵", "Open", Enter),
-                ("Y", "Copy paths", Char('Y')),
+                ("Y", copy_all, Char('Y')),
                 ("o", manager, Char('o')),
             ],
             None if c.w < 55 => &[
@@ -1556,7 +1585,7 @@ impl Layout {
                 ("Tab", "List", Tab),
                 ("i", "Details", Char('i')),
                 ("o", manager, Char('o')),
-                ("y", "Copy path", Char('y')),
+                ("y", copy, Char('y')),
                 ("?", "Help", Char('?')),
                 ("q", "Quit", Char('q')),
             ],
@@ -1571,7 +1600,7 @@ impl Layout {
                 ("Esc", escape, Esc),
                 ("s", "Sort", Char('s')),
                 ("o", manager, Char('o')),
-                ("y", "Copy path", Char('y')),
+                ("y", copy, Char('y')),
                 ("R", "Refresh", Char('R')),
                 ("?", "Help", Char('?')),
                 ("q", "Quit", Char('q')),
@@ -1825,20 +1854,6 @@ fn percent(value: u64, total: u64) -> String {
     }
 }
 
-pub(crate) fn bytes(value: u64) -> String {
-    let mut size = value as f64;
-    for unit in ["B", "KB", "MB", "GB", "TB", "PB", "EB"] {
-        if size < 999.5 {
-            let precision = usize::from(size < 100.0) + usize::from(size < 10.0);
-            let scale = [1.0, 10.0, 100.0][precision];
-            let rounded = (size * scale).round() / scale;
-            return format!("{rounded} {unit}");
-        }
-        size /= 1000.0;
-    }
-    unreachable!()
-}
-
 fn number(n: u64) -> String {
     let mut s = n.to_string();
     let mut at = s.len();
@@ -1859,6 +1874,7 @@ fn modified(seconds: u64) -> String {
     stamp
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn timestamp(seconds: u64) -> String {
     if seconds == 0 {
         return "Unknown".into();
@@ -1887,11 +1903,22 @@ const HELP: &[(&str, &str)] = &[
         "Select a range · ↑ ↓ or k j extend · v or Esc cancels",
     ),
     ("Backspace", "Collect · remove from the list in review"),
-    ("C", "Review the saved collector · Esc returns to browsing"),
+    (
+        "C",
+        if SAMPLE {
+            "Review the sample collector · Esc returns to browsing"
+        } else {
+            "Review the saved collector · Esc returns to browsing"
+        },
+    ),
     ("X  in review", "Clear list only · files stay on disk"),
     (
         "D",
-        "Review permanent deletion · Enter starts the 3-second countdown",
+        if SAMPLE {
+            "Review sample deletion · Enter starts the 3-second countdown"
+        } else {
+            "Review permanent deletion · Enter starts the 3-second countdown"
+        },
     ),
     ("Esc", "Cancel deletion during review or countdown"),
     ("e", "Last cleanup result · full details"),
@@ -1906,7 +1933,13 @@ const HELP: &[(&str, &str)] = &[
     ),
     (
         "[  ]  ~",
-        "Back · forward · scan root (each has its own collector)",
+        if SAMPLE {
+            "Back · forward · sample root"
+        } else if cfg!(target_arch = "wasm32") {
+            "Back · forward · scan root"
+        } else {
+            "Back · forward · scan root (each has its own collector)"
+        },
     ),
     ("gg  G", "First / last item · Home / End"),
     ("Ctrl+D  Ctrl+U", "Half a page down / up"),
@@ -1937,7 +1970,14 @@ const HELP: &[(&str, &str)] = &[
         "Esc",
         "Close panels · clear search, then age filter · go up",
     ),
-    ("R", "Refresh index · load a completed update"),
+    (
+        "R",
+        if SAMPLE {
+            "Refresh the sample index"
+        } else {
+            "Refresh index · load a completed update"
+        },
+    ),
     (
         "s  r",
         "Sort by size, name, modified, files · reverse order",
@@ -1946,8 +1986,22 @@ const HELP: &[(&str, &str)] = &[
         "i  I  p",
         "Details · current folder · containing folder in Diskbloom",
     ),
-    ("o", "Reveal in Finder or File Manager (desktop only)"),
-    ("y  Y", "Copy path · copy all collector paths"),
+    (
+        "o",
+        if SAMPLE {
+            "Reveal is unavailable on the sample disk"
+        } else {
+            "Reveal in Finder or File Manager (desktop only)"
+        },
+    ),
+    (
+        "y  Y",
+        if SAMPLE {
+            "Select sample path · all collected paths"
+        } else {
+            "Copy path · copy all collector paths"
+        },
+    ),
     (
         "Mouse",
         "Hover for details · click to open · wheel to scroll",

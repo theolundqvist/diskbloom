@@ -1,10 +1,17 @@
 [package]
 name = "diskbloom"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2024"
 description = "Explore disk usage with a zoomable sunburst in your terminal or browser"
 repository = "https://github.com/theolundqvist/diskbloom"
-exclude = ["assets/", "docs/"]
+include = [
+    "src/**", "tests/**", "web/**", "README.md",
+    "docs/demo/app.js", "docs/demo/style.css", "docs/demo/*.woff2", "docs/demo/font-license.txt",
+]
+
+[workspace]
+members = ["browser"]
+default-members = ["."]
 
 [dependencies]
 base64 = "0.22"
@@ -22,3 +29,10 @@ tempfile = "3"
 
 [profile.dev]
 debug = "line-tables-only"
+
+[profile.browser]
+inherits = "release"
+strip = "symbols"
+codegen-units = 1
+lto = true
+panic = "abort"

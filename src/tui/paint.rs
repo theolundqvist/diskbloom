@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{self, Write};
 use unicode_width::UnicodeWidthChar;
 
@@ -229,6 +230,39 @@ impl Canvas {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn send(&self, words: &mut Vec<u32>) {
+        fn rgb(Color(r, g, b): Color) -> u32 {
+            u32::from_be_bytes([0, r, g, b])
+        }
+
+        words.clear();
+        words.reserve(self.cells.len() * 3);
+        let mut first_suffix = None;
+        for (i, cell) in self.cells.iter().enumerate() {
+            words.extend_from_slice(&[
+                cell.ch as u32,
+                rgb(cell.fg) | ((cell.bold as u32) << 24),
+                rgb(cell.bg),
+            ]);
+            if cell.suffix.is_some() {
+                first_suffix.get_or_insert(i);
+            }
+        }
+        // Sparse combining marks follow the fixed-width cell triples in reading order.
+        if let Some(start) = first_suffix {
+            for (i, cell) in self.cells.iter().enumerate().skip(start) {
+                if let Some(suffix) = &cell.suffix {
+                    for ch in suffix.chars() {
+                        words.extend_from_slice(&[i as u32, ch as u32]);
+                    }
+                }
+            }
+        }
+        unsafe { crate::host::cells(words.as_ptr(), words.len() * 4) };
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn draw(&self, out: &mut Vec<u8>, last: &Self) -> io::Result<()> {
         let full = self.w != last.w || self.h != last.h;
         let mut next = None;

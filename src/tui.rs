@@ -1,13 +1,27 @@
+#[cfg_attr(target_arch = "wasm32", path = "tui/chart.rs")]
 mod chart;
+#[cfg(target_arch = "wasm32")]
+#[path = "../browser/src/display.rs"]
+mod display;
+#[cfg_attr(target_arch = "wasm32", path = "tui/layout.rs")]
 mod layout;
+#[cfg_attr(target_arch = "wasm32", path = "tui/motion.rs")]
 mod motion;
+#[cfg_attr(target_arch = "wasm32", path = "tui/paint.rs")]
 mod paint;
+#[cfg_attr(target_arch = "wasm32", path = "tui/timeline.rs")]
 mod timeline;
 
-use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::io;
+use std::time::Duration;
 
+#[cfg(target_arch = "wasm32")]
+use crate::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+#[cfg(target_arch = "wasm32")]
+use crate::{Instant, SAMPLE};
+#[cfg(not(target_arch = "wasm32"))]
 use crossterm::{
     cursor::{Hide, Show},
     event::{
@@ -19,12 +33,21 @@ use crossterm::{
     terminal::{self, DisableLineWrap, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen},
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::{
+    io::Write,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+const SAMPLE: bool = false;
+
 use crate::cleanup::COUNTDOWN;
 use crate::model::{Entry, Query, View};
 use crate::session::cleanup::{Plan, Preparation, Receipt, Status};
 use crate::session::{Session, State, stale};
 use chart::{Chart, Slot};
-pub(crate) use layout::bytes;
 use layout::{Layout, Zones};
 use motion::{Motion, Phase};
 use paint::Canvas;
@@ -124,8 +147,8 @@ impl Place {
     }
 }
 
-struct App<'a> {
-    scan: &'a mut Session,
+struct App {
+    scan: Session,
     state: State,
     view: View,
     here: Place,
@@ -159,11 +182,15 @@ struct App<'a> {
     quit: bool,
 }
 
-impl<'a> App<'a> {
-    fn new(scan: &'a mut Session, older_than: Option<u32>) -> io::Result<Self> {
+impl App {
+    fn new(mut scan: Session, older_than: Option<u32>) -> io::Result<Self> {
         let mut here = Place::default();
         here.query.older_than = older_than;
-        let (view, state) = here.open(scan)?;
+        let (view, state) = here.open(&mut scan)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let manager = crate::desktop::manager();
+        #[cfg(target_arch = "wasm32")]
+        let manager = scan.manager();
         let mut chart = Chart::default();
         chart.update(&view, here.query.depth);
         let mut app = Self {
@@ -182,7 +209,7 @@ impl<'a> App<'a> {
             editing: None,
             timeline: None,
             pending_g: None,
-            manager: crate::desktop::manager(),
+            manager,
             marks: Vec::new(),
             marks_loaded: false,
             deleting: false,
@@ -348,7 +375,7 @@ impl<'a> App<'a> {
     fn reload(&mut self, track: Option<u32>, changed: bool) -> io::Result<()> {
         let scanning = self.view.scanning;
         let scanned = self.view.scanned;
-        let view = self.here.read(self.scan)?;
+        let view = self.here.read(&mut self.scan)?;
         self.set_view(view, changed);
         if scanning
             && (!self.view.scanning || scanned != self.view.scanned)
@@ -424,7 +451,13 @@ impl<'a> App<'a> {
     fn update(&mut self, requested: bool) -> io::Result<bool> {
         let previous = self.state;
         self.state = if requested {
-            self.scan.refresh()?
+            match self.scan.refresh() {
+                Err(error) if cfg!(target_arch = "wasm32") => {
+                    self.notify(format!("Cannot refresh index: {error}"));
+                    return Ok(true);
+                }
+                state => state?,
+            }
         } else {
             self.scan.status()?
         };
@@ -458,7 +491,7 @@ impl<'a> App<'a> {
         let mut ancestors = ids.into_iter().rev().flatten();
         self.view = loop {
             self.here.query.id = ancestors.next().unwrap_or(0);
-            let view = self.here.read(self.scan)?;
+            let view = self.here.read(&mut self.scan)?;
             if view.current.dir {
                 break view;
             }
@@ -581,7 +614,7 @@ impl<'a> App<'a> {
         let had_collector = self.deleting || !self.marks.is_empty();
         self.close_layers();
         std::mem::swap(&mut self.here, place);
-        std::mem::swap(self.scan, &mut scope.scan);
+        std::mem::swap(&mut self.scan, &mut scope.scan);
         std::mem::swap(&mut self.outcome, &mut scope.outcome);
         place.scope = Some(scope);
         self.view = view;
@@ -633,7 +666,11 @@ impl<'a> App<'a> {
     }
 
     fn can_ascend(&self) -> bool {
-        !self.view.ancestors.is_empty() || self.scan.root().parent().is_some()
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.scan.root().parent().is_some() {
+            return true;
+        }
+        !self.view.ancestors.is_empty()
     }
 
     fn parent(&mut self) -> io::Result<()> {
@@ -647,7 +684,10 @@ impl<'a> App<'a> {
             } else {
                 self.visit(parent.id)?;
             }
-        } else if let Some(parent) = self.scan.root().parent() {
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(parent) = self.scan.root().parent() {
             let opened = Session::open(parent, true, false)
                 .and_then(|scan| scan.ok_or_else(|| io::Error::other("No parent index")));
             let result = opened.and_then(|scan| {
@@ -905,7 +945,7 @@ impl<'a> App<'a> {
         let ids = self.mark_ids();
         self.scroll = 0;
         self.motion.phase = Phase::Still;
-        self.popup = Some(match Preparation::start(self.scan, &ids) {
+        self.popup = Some(match Preparation::start(&mut self.scan, &ids) {
             Ok(prep) => Popup::Preparing { prep, ids },
             Err(error) => Popup::Report(format!("Cannot delete: {error}")),
         });
@@ -948,10 +988,14 @@ impl<'a> App<'a> {
     }
 
     fn start_due(&mut self) -> bool {
-        if self
-            .deadline()
-            .is_none_or(|deadline| Instant::now() < deadline)
-        {
+        let Some(deadline) = self.deadline() else {
+            return false;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let due = Instant::now() >= deadline;
+        #[cfg(target_arch = "wasm32")]
+        let due = deadline.ready_to_start();
+        if !due {
             return false;
         }
         let Some(Popup::Delete { plan, .. }) = self.popup.take() else {
@@ -1057,7 +1101,11 @@ impl<'a> App<'a> {
 
     fn show_in_manager(&mut self) {
         let Some(manager) = self.manager else {
-            self.notify("No desktop here · y copies the path");
+            self.notify(if SAMPLE {
+                "Sample disk · y shows the path"
+            } else {
+                "No desktop here · y copies the path"
+            });
             return;
         };
         let Some(id) = self.path_id() else {
@@ -1171,8 +1219,28 @@ impl<'a> App<'a> {
         self.reset_filter()
     }
 
+    fn paste(&mut self, text: &str) -> io::Result<()> {
+        self.pending_g = None;
+        if self.timeline.is_some() {
+            self.paste_days(text);
+        } else if let Some(pos) = &mut self.editing {
+            let clean;
+            let insert = if text.chars().any(char::is_control) {
+                clean = text.chars().filter(|c| !c.is_control()).collect::<String>();
+                &clean
+            } else {
+                text
+            };
+            self.here.query.search.insert_str(*pos, insert);
+            *pos += insert.len();
+            self.reset_filter()?;
+        }
+        Ok(())
+    }
+
     fn key(&mut self, mut key: KeyEvent) -> io::Result<()> {
         use KeyCode::*;
+        #[cfg(not(target_arch = "wasm32"))]
         if key.kind == KeyEventKind::Release {
             return Ok(());
         }
@@ -1549,6 +1617,26 @@ impl<'a> App<'a> {
     }
 }
 
+pub(crate) fn bytes(value: u64) -> String {
+    let mut size = value as f64;
+    for unit in ["B", "KB", "MB", "GB", "TB", "PB", "EB"] {
+        if size < 999.5 {
+            let precision = usize::from(size < 100.0) + usize::from(size < 10.0);
+            let scale = [1.0, 10.0, 100.0][precision];
+            let rounded = (size * scale).round() / scale;
+            return format!("{rounded} {unit}");
+        }
+        size /= 1000.0;
+    }
+    unreachable!()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn supports_graphics() -> bool {
+    true
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn supports_graphics() -> bool {
     let term = std::env::var("TERM").unwrap_or_default();
     !term.starts_with("screen")
@@ -1561,17 +1649,21 @@ fn supports_graphics() -> bool {
                         .is_ok_and(|s| s.eq_ignore_ascii_case("ghostty")))))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static STOP: AtomicBool = AtomicBool::new(false);
 
+#[cfg(not(target_arch = "wasm32"))]
 extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct Terminal {
     renderer: chart::Renderer,
     handlers: [(libc::c_int, libc::sighandler_t); 3],
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Terminal {
     fn enter() -> io::Result<Self> {
         STOP.store(false, Ordering::Relaxed);
@@ -1598,6 +1690,7 @@ impl Terminal {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Terminal {
     fn drop(&mut self) {
         let mut out = io::stdout().lock();
@@ -1620,48 +1713,89 @@ impl Drop for Terminal {
     }
 }
 
-pub fn run(scan: &mut Session, older_than: Option<u32>) -> io::Result<()> {
-    let mut app = App::new(scan, older_than)?;
-    let mut term = Terminal::enter()?;
-    let mut metrics = layout::Metrics::read()?;
-    let mut frame = Canvas::default();
-    let mut last = Canvas::default();
-    let mut zones = Zones::default();
-    let mut out = Vec::new();
-    let mut refresh = Instant::now() + REFRESH;
-    let mut dirty = true;
-    let mut picking = false;
-    while !app.quit && !STOP.load(Ordering::Relaxed) {
+struct Screen {
+    app: App,
+    metrics: layout::Metrics,
+    frame: Canvas,
+    zones: Zones,
+    out: Vec<u8>,
+    refresh: Instant,
+    dirty: bool,
+    picking: bool,
+}
+
+impl Screen {
+    fn new(app: App, metrics: layout::Metrics) -> Self {
+        Self {
+            app,
+            metrics,
+            frame: Canvas::default(),
+            zones: Zones::default(),
+            out: Vec::new(),
+            refresh: Instant::now() + REFRESH,
+            dirty: true,
+            picking: false,
+        }
+    }
+
+    fn resize(&mut self, metrics: layout::Metrics) -> io::Result<()> {
+        self.metrics = metrics;
+        self.zones.reset();
+        self.dirty = true;
+        let app = &mut self.app;
+        app.pending_g = None;
+        app.hover = None;
+        app.wide = metrics.wide();
+        if let Some(Popup::Delete { drawn, .. }) = &mut app.popup {
+            *drawn = false;
+        }
+        if !metrics.visible()
+            && (app.deadline().is_some()
+                || (cfg!(target_arch = "wasm32") && app.reviewing_delete()))
+        {
+            app.command(KeyCode::Esc)?;
+        }
+        Ok(())
+    }
+
+    fn draw(&mut self, renderer: &mut chart::Renderer) -> io::Result<()> {
+        let app = &mut self.app;
         let now = Instant::now();
-        dirty |= app.start_due() || app.poll_review();
-        if picking && app.preview_at().is_some_and(|at| now >= at) {
-            dirty |= app.preview_days();
+        let started = app.start_due();
+        self.dirty |= started || app.poll_review();
+        if cfg!(target_arch = "wasm32") && started {
+            self.refresh = now;
         }
-        let returning = picking && app.timeline.is_none();
+        if (self.picking || cfg!(target_arch = "wasm32"))
+            && app.preview_at().is_some_and(|at| now >= at)
+        {
+            self.dirty |= app.preview_days();
+        }
+        let returning = self.picking && app.timeline.is_none();
         if returning {
-            refresh = now + REFRESH;
+            self.refresh = now + REFRESH;
         }
-        if now >= refresh {
+        if now >= self.refresh {
             if app.timeline.is_some() {
                 app.refresh_timeline(now);
             } else if app.reviewing_delete() {
-                dirty |= app.deadline().is_some();
+                self.dirty |= app.deadline().is_some();
             } else if app.deleting && app.poll_cleanup() {
-                dirty = true;
+                self.dirty = true;
             } else if app.view.scanning && app.anchor.is_none() {
                 app.refresh()?;
-                dirty = true;
+                self.dirty = true;
             } else if !app.view.scanning && app.state == State::Scanning {
                 app.restore_marks();
                 app.state = app.scan.status()?;
-                dirty = true;
+                self.dirty = true;
             } else if app.anchor.is_none()
                 && app.motion.phase != Phase::Done
                 && matches!(app.state, State::Refreshing | State::Updated)
             {
-                dirty |= app.update(false)?;
+                self.dirty |= app.update(false)?;
             }
-            refresh = Instant::now() + REFRESH;
+            self.refresh = Instant::now() + REFRESH;
         }
         let drawing = app.motion.active();
         if !drawing
@@ -1670,11 +1804,11 @@ pub fn run(scan: &mut Session, older_than: Option<u32>) -> io::Result<()> {
                     && app.motion.time() >= 1.35))
         {
             app.motion.phase = Phase::Still;
-            dirty = true;
+            self.dirty = true;
         }
         if app.motion.phase == Phase::Done && !drawing {
             app.finish_reflow();
-            dirty = true;
+            self.dirty = true;
         } else if app.motion.phase != Phase::Done {
             app.release = None;
         }
@@ -1682,84 +1816,138 @@ pub fn run(scan: &mut Session, older_than: Option<u32>) -> io::Result<()> {
             && result.until.is_some_and(|until| now >= until)
         {
             result.until = None;
-            dirty = true;
+            self.dirty = true;
         }
         if drawing && now >= app.motion.next {
-            dirty = true;
+            self.dirty = true;
         }
         if app.notice.as_ref().is_some_and(|(_, until)| now >= *until) {
             app.notice = None;
-            dirty = true;
+            self.dirty = true;
         }
-        if dirty {
-            picking = app.timeline.is_some();
-            app.wide = metrics.w >= 72 && metrics.h >= 17;
-            app.motion.next =
-                Instant::now() + Duration::from_millis(if app.pixels { 42 } else { 30 });
-            let layout = Layout::new(&app, metrics);
+        if self.dirty {
+            self.picking = app.timeline.is_some();
+            app.wide = self.metrics.wide();
+            let interval = if cfg!(target_arch = "wasm32") {
+                16
+            } else if app.pixels {
+                42
+            } else {
+                30
+            };
+            app.motion.next = Instant::now() + Duration::from_millis(interval);
+            let layout = Layout::new(app, self.metrics);
             app.fit(layout.page(), returning)?;
             app.release
                 .as_mut()
                 .unwrap_or(&mut app.chart)
                 .animate(&app.motion);
-            frame.reset(metrics.w, metrics.h);
-            zones.reset();
-            out.clear();
-            out.extend_from_slice(b"\x1b[?2026h");
+            self.frame.reset(self.metrics.w, self.metrics.h);
+            self.zones.reset();
+            self.out.clear();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.out.extend_from_slice(b"\x1b[?2026h");
             layout.draw(
-                &mut app,
-                &mut frame,
-                &mut zones,
-                &mut term.renderer,
-                &mut out,
+                app,
+                &mut self.frame,
+                &mut self.zones,
+                renderer,
+                &mut self.out,
             )?;
-            frame.draw(&mut out, &last)?;
-            if app.start_due() {
-                continue;
-            }
-            out.extend_from_slice(b"\x1b[?2026l");
-            let mut stdout = io::stdout().lock();
-            stdout.write_all(&out)?;
-            stdout.flush()?;
-            std::mem::swap(&mut last, &mut frame);
-            dirty = false;
-            if metrics.w >= 22
-                && metrics.h >= 8
-                && app.visible_outcome().is_some()
-                && let Some(result) = &mut app.outcome
-                && result.pending
-            {
-                result.pending = false;
-                let millis = if result.receipt.success { 3800 } else { 9000 };
-                result.until = Some(Instant::now() + Duration::from_millis(millis));
-                if let Err(error) = app.scan.ack_cleanup(&result.receipt.id) {
-                    app.notify(format!("Cannot dismiss result: {error}"));
-                    dirty = true;
-                }
+        }
+        Ok(())
+    }
+
+    fn sent(&mut self) {
+        self.dirty = false;
+        let app = &mut self.app;
+        if self.metrics.visible()
+            && app.visible_outcome().is_some()
+            && let Some(result) = &mut app.outcome
+            && result.pending
+        {
+            result.pending = false;
+            let millis = if result.receipt.success { 3800 } else { 9000 };
+            result.until = Some(Instant::now() + Duration::from_millis(millis));
+            if let Err(error) = app.scan.ack_cleanup(&result.receipt.id) {
+                app.notify(format!("Cannot dismiss result: {error}"));
+                self.dirty = true;
             }
         }
-        if let Some(Popup::Delete { drawn, .. }) = &mut app.popup
+    }
+
+    fn wake(&self) -> Option<Instant> {
+        let app = &self.app;
+        let now = Instant::now();
+        let polling = !cfg!(target_arch = "wasm32")
+            || app.deleting
+            || app.deadline().is_some()
+            || (!app.reviewing_delete()
+                && app.anchor.is_none()
+                && (app.view.scanning
+                    || matches!(
+                        app.state,
+                        State::Scanning | State::Refreshing | State::Updated
+                    )));
+        let review = match &app.popup {
+            Some(Popup::Preparing { .. }) => Some(now + Duration::from_millis(20)),
+            Some(Popup::Delete { plan, .. }) if plan.deadline.is_none() => {
+                Some(now + plan.expires.saturating_duration_since(now + COUNTDOWN))
+            }
+            _ => None,
+        };
+        let animate =
+            app.motion.active() || matches!(app.motion.phase, Phase::Cancel | Phase::Done);
+        [
+            self.dirty.then_some(now),
+            polling.then_some(self.refresh),
+            app.deadline(),
+            app.preview_at(),
+            review,
+            app.notice.as_ref().map(|(_, until)| *until),
+            app.outcome.as_ref().and_then(|result| result.until),
+            animate.then_some(app.motion.next),
+            matches!(app.motion.phase, Phase::Pick | Phase::Undo)
+                .then(|| app.motion.start + Duration::from_millis(1350)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run(scan: Session, older_than: Option<u32>) -> io::Result<()> {
+    let app = App::new(scan, older_than)?;
+    let mut term = Terminal::enter()?;
+    let mut screen = Screen::new(app, layout::Metrics::read()?);
+    let mut last = Canvas::default();
+    while !screen.app.quit && !STOP.load(Ordering::Relaxed) {
+        screen.draw(&mut term.renderer)?;
+        if screen.dirty {
+            screen.frame.draw(&mut screen.out, &last)?;
+            if screen.app.start_due() {
+                continue;
+            }
+            screen.out.extend_from_slice(b"\x1b[?2026l");
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&screen.out)?;
+            stdout.flush()?;
+            std::mem::swap(&mut last, &mut screen.frame);
+            screen.sent();
+        }
+        if let Some(Popup::Delete { drawn, .. }) = &mut screen.app.popup
             && !*drawn
         {
             // A buffered Enter from before the review frame cannot confirm it.
-            *drawn = metrics.w >= 22 && metrics.h >= 8 && !event::poll(Duration::ZERO)?;
+            *drawn = screen.metrics.visible() && !event::poll(Duration::ZERO)?;
         }
-        let mut wake = app
-            .deadline()
-            .map_or(refresh, |deadline| deadline.min(refresh));
-        if let Some(at) = app.preview_at() {
-            wake = wake.min(at);
-        }
-        if drawing {
-            wake = wake.min(app.motion.next);
-        }
-        if matches!(app.popup, Some(Popup::Preparing { .. })) {
-            wake = wake.min(Instant::now() + Duration::from_millis(20));
-        }
+        let wake = screen.wake().unwrap_or(screen.refresh);
         if !event::poll(wake.saturating_duration_since(Instant::now()))? {
             continue;
         }
-        dirty = true;
+        screen.dirty = true;
+        let app = &mut screen.app;
         let event = event::read()?;
         if !matches!(event, Event::Key(_)) {
             app.pending_g = None;
@@ -1778,33 +1966,18 @@ pub fn run(scan: &mut Session, older_than: Option<u32>) -> io::Result<()> {
         }
         match event {
             Event::Key(key) => app.key(key)?,
-            Event::Mouse(mouse) => dirty = app.mouse(mouse, &zones)?,
-            Event::Paste(text) if app.timeline.is_some() => app.paste_days(&text),
-            Event::Paste(text) if app.editing.is_some() => {
-                let pos = app.editing.as_mut().unwrap();
-                let insert: String = text.chars().filter(|c| !c.is_control()).collect();
-                app.here.query.search.insert_str(*pos, &insert);
-                *pos += insert.len();
-                app.reset_filter()?;
-            }
+            Event::Mouse(mouse) => screen.dirty = app.mouse(mouse, &screen.zones)?,
+            Event::Paste(text) => app.paste(&text)?,
             Event::Resize(_, _) => {
-                metrics = layout::Metrics::read()?;
-                zones.reset();
-                if let Some(Popup::Delete { drawn, .. }) = &mut app.popup {
-                    *drawn = false;
-                    if (metrics.w < 22 || metrics.h < 8) && app.deadline().is_some() {
-                        app.command(KeyCode::Esc)?;
-                    }
-                }
-                app.hover = None;
+                screen.resize(layout::Metrics::read()?)?;
                 last = Canvas::default();
                 term.renderer.clear(&mut io::stdout())?;
             }
             _ => {}
         }
     }
-    if app.timeline.is_some() {
-        app.scan.cancel_timeline()?;
+    if screen.app.timeline.is_some() {
+        screen.app.scan.cancel_timeline()?;
     }
     Ok(())
 }

@@ -1,6 +1,6 @@
 # Diskbloom
 
-See where your disk space went. Explore the same folders in a **native terminal UI** or a **local browser**, with one Rust binary for Linux and macOS.
+See where your disk space went. The **native terminal** and **local browser** use the same Rust interface, keyboard shortcuts and disk map. One binary for Linux and macOS.
 
 [Try Diskbloom in your browser](https://theolundqvist.github.io/diskbloom/) with a sample disk. Changes are simulated and reset when you reload.
 
@@ -46,7 +46,7 @@ Each command prints one JSON object. Inspect and search wait for a finished pass
 
 `--older-than DAYS` looks below the current folder for items last modified **more than** that many 24-hour days ago. A matching folder includes its contents once. Inside a folder with newer edits, older items still appear individually. The map and `matched_bytes` count only matches; `current` still describes the whole folder. `modified_before` is the exclusive cutoff in Unix seconds. During a scan, files appear first; whole folders qualify only after the scan finishes without read errors in that branch. Filtering doesn't select, remove or protect anything. Review the entire collector before deleting.
 
-## In the terminal
+## In the terminal and browser
 
 ![Native Diskbloom running in Kitty, inspecting a second-ring folder with its parent highlighted in the ranked list](assets/terminal.png)
 
@@ -56,40 +56,43 @@ Press **`f`** in the terminal or browser to preview older files. The timeline ru
 
 `Esc` goes up, even past the folder you launched from. Opening a parent for the first time may start a scan. Each scan folder keeps its own collector. The web server and JSON commands stay inside the folder you chose.
 
-| Action | Terminal | Browser |
-| --- | --- | --- |
-| Move | `↑` `↓` or `k` `j` | `↑` `↓` or `k` `j` |
-| First / last result | `gg` / `G` | `gg` / `G` |
-| Half page down / up | `Ctrl+D` / `Ctrl+U` | `Ctrl+D` / `Ctrl+U` |
-| Full screen down / up | `Ctrl+F` / `Ctrl+B` | |
-| Copy path / all collected paths | `y` / `Y` | `y` / `Y` |
-| Show in Finder or the local file manager | `o` | `o` |
-| Show in the containing folder inside Diskbloom | `p` | `p` |
-| Select a range | `v` then move, or `Shift` + `↑` `↓` | `v` then move, or `Shift` + `↑` `↓` |
-| Cancel selection | `Esc` or `v` | `Esc` or `v` |
-| Go up | `Esc` or `←` | `Esc` or `←` |
-| Back / forward | `[` `]` | Browser history |
-| Show more / fewer rings | `+` `-` | `+` `-` |
-| Search below this folder | `/` | `/` |
-| Filter by last modification | `f` | `f` |
-| Sort / reverse | `s` `r` | Sort menu and arrow |
-| Inspect selection | `i` | `i` |
-| Collect / remove in review | `Backspace` | `Backspace` |
-| Review | `c` | `c` |
-| Clear the list in review (keep files) | `x` | `x` |
-| Review permanent deletion | `d` | `d` |
-| Show controls | `?` | `?` |
-| Quit | `q` | `Ctrl-C` in the serving terminal |
+| Action | Keys |
+| --- | --- |
+| Move | `↑` `↓` or `k` `j` |
+| Open / go up | `Enter` or `l` / `Esc` or `h` |
+| First / last result | `gg` / `G` |
+| Half page down / up | `Ctrl+D` / `Ctrl+U` |
+| Full page down / up | `Ctrl+F` / `Ctrl+B` or `PageDown` / `PageUp` |
+| Copy path / all collected paths | `y` / `Y` |
+| Reveal in Finder or a local file manager | `o` |
+| Show the containing folder inside Diskbloom | `p` |
+| Select a range | `v` then move, or `Shift` + `↑` `↓` |
+| Cancel selection | `Esc` or `v` |
+| Back / forward / scan root | `[` / `]` / `~` |
+| Switch between list and rings | `Tab` |
+| Show more / fewer rings | `+` / `-` |
+| Cycle split, list and map | `V` |
+| Toggle pixel and text graphics where supported | `t` |
+| Search by name / filter by last edit | `/` / `f` |
+| Sort / reverse | `s` / `r` |
+| Inspect selection / current folder | `i` / `I` |
+| Refresh | `R` |
+| Collect / remove in review | `Backspace` |
+| Review / clear the list in review (keep files) | `c` / `x` |
+| Review permanent deletion / last outcome | `d` / `e` |
+| Help / quit | `?` / `q` |
 
-`o` reveals the item without opening it. This uses Finder on macOS and a desktop supporting `FileManager1` on Linux. It works on the machine running Diskbloom, not across an SSH connection to a headless server. `y` uses the local Mac clipboard, the tmux paste buffer and clipboard request when in tmux, or the terminal’s OSC 52 support. In tmux, paste from the buffer with your prefix followed by `]`.
+`o` reveals the item without opening it. This uses Finder on macOS and a desktop supporting `FileManager1` on Linux. It works on the machine running Diskbloom, not across an SSH connection to a headless server. `y` uses the browser clipboard in the browser, or the local Mac clipboard, tmux paste buffer or OSC 52 in a terminal.
 
-Direct Kitty and Ghostty sessions draw a pixel-resolution map. In tmux, Mosh and other text terminals, Diskbloom fits colored fractional blocks to each cell. A taller pane gives the map more detail. Press `V` (Shift+v) to switch between the split view, list and map. On narrow terminals the list takes priority.
+The browser and direct Kitty and Ghostty sessions draw high-resolution rings. During cleanup the wave breaks into colored terminal cells, then sharpens as the map settles. In tmux, Mosh and other text terminals, Diskbloom fits colored fractional blocks to each cell. A taller pane gives the map more detail.
 
-## In the browser
+In the browser, focus the explorer first. If your browser reserves a shortcut, use the alternative keys above. `q` exits the view, not the server. Press `Ctrl+C` in the serving terminal to stop it. On a phone, tap **V View** to switch between the map and list.
 
-<img src="assets/mobile.png" alt="Compact browser with a project open and a list of its largest folders" width="270" align="right">
+## Collect and review
 
-The chart and ranked list stay linked. Follow a large slice, search recursively for a name, or tap a breadcrumb to return to an earlier folder. One to six rings are visible at once; you can keep opening folders beyond that.
+<img src="assets/mobile.png" alt="Mobile browser showing the Projects map and the size of Northlight" width="270" align="right">
+
+The chart and ranked list stay linked. Follow a large slice, search recursively for a name, or tap a breadcrumb to return to an earlier folder. Right-click a sector or row to toggle it in the collector.
 
 **Backspace collects.** To collect several rows, press `v` and move, or start with Shift+↑ or Shift+↓. Move back toward the first row to shrink the range. Backspace adds the highlighted rows together; Esc cancels. In review, Backspace removes the highlighted items and `x` clears the list. Neither touches the files.
 
@@ -125,3 +128,7 @@ Open the full URL printed by Diskbloom locally. Keep it private: its fragment en
 - **Allocated does not mean reclaimable.** Other hard links, shared blocks and snapshots can keep space in use after a file is removed.
 
 All screenshots and the demo use a synthetic directory tree scanned by Diskbloom.
+
+## Building the browser interface
+
+The binary embeds the browser assets, so installing Diskbloom does not require a WebAssembly toolchain. After changing the shared terminal code, run `rustup target add wasm32-unknown-unknown` once, then `browser/build.sh` before building the binary. The script builds two modules: the in-memory sample for GitHub Pages and the local explorer for `--web`. Only the local build communicates with the disk scanner.

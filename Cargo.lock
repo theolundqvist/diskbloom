@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "diskbloom"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "base64",
  "crossterm",
@@ -118,6 +118,17 @@ dependencies = [
  "serde_urlencoded",
  "tempfile",
  "tiny_http",
+ "unicode-width",
+]
+
+[[package]]
+name = "diskbloom-browser"
+version = "0.1.0"
+dependencies = [
+ "bitflags",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
  "unicode-width",
 ]
 
