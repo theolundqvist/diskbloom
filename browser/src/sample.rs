@@ -182,8 +182,8 @@ pub struct Session {
 impl Session {
     pub fn new() -> Self {
         let as_of = unix_time();
-        let sample = serde_json::from_str(include_str!("sample/studio.json"))
-            .expect("Invalid Studio sample");
+        let sample =
+            serde_json::from_str(include_str!("sample/disk.json")).expect("Invalid sample disk");
         let mut disk = Disk::default();
         disk.index(sample, 0, as_of);
         Self {
@@ -237,10 +237,13 @@ impl Session {
     }
 
     pub fn save(&mut self, mut ids: Vec<u32>) -> io::Result<Vec<Entry>> {
-        if ids.contains(&0) {
-            return Err(io::Error::other("Protected: /Studio"));
-        }
         let mut disk = self.disk.borrow_mut();
+        if ids.contains(&0) {
+            return Err(io::Error::other(format!(
+                "Protected: {}",
+                disk.entry(0).path
+            )));
+        }
         disk.selected(&mut ids)?;
         if ids.len() > MAX_MARKS {
             return Err(io::Error::other("Collector full · 500 paths max"));

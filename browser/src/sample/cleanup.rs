@@ -83,7 +83,7 @@ impl Plan {
         disk.remove(&self.ids, unix_time());
         disk.marks.clear();
         disk.receipt = Some(Receipt {
-            id: format!("studio-{}", disk.revision),
+            id: format!("sample-{}", disk.revision),
             success: true,
             message: format!(
                 "{} freed on sample disk",

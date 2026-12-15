@@ -92,7 +92,7 @@ In the browser, focus the explorer first. If your browser reserves a shortcut, u
 
 ## Collect and review
 
-<img src="assets/mobile.png" alt="Mobile browser showing the Projects map and the size of Northlight" width="270" align="right">
+<img src="assets/mobile.png" alt="Mobile browser showing the dev folder and the size of paseo" width="270" align="right">
 
 The chart and ranked list stay linked. Follow a large slice, search recursively for a name, or tap a breadcrumb to return to an earlier folder. Right-click a sector or row to toggle it in the collector.
 
