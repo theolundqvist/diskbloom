@@ -8,6 +8,9 @@ use super::motion::{Motion, Phase, Wave, ease};
 use super::paint::{BG, COLORS, Canvas, Color, INK, Rect};
 use crate::model::{Entry, View};
 
+#[path = "zoom.rs"]
+mod zoom;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Slot {
     ring: usize,
@@ -27,11 +30,31 @@ pub(super) struct Segment {
     removed: (f32, f32),
 }
 
+impl Segment {
+    fn tone(&self, level: usize, active: Option<&Self>, rim: f32) -> (Color, f32) {
+        let depth = level as f32;
+        let mut strength = 1.0 / (1.0 + depth * 0.265);
+        if let Some(focus) = active {
+            if self.id == focus.id {
+                return (self.color.mix(INK, 0.23 + rim * 0.77), 1.0);
+            } else if self.start <= focus.start && self.end >= focus.end {
+                strength = 0.98 - depth * 0.06;
+            } else if self.family != focus.family {
+                strength *= 0.64;
+            } else {
+                strength *= 0.90;
+            }
+        }
+        (self.color, strength)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Chart {
     rings: Vec<Vec<Segment>>,
     revision: usize,
     current: u32,
+    zoom: Option<zoom::Zoom>,
     removed: f32,
     wave: Wave,
     cell_wave: bool,
@@ -39,7 +62,31 @@ pub(super) struct Chart {
 }
 
 impl Chart {
+    pub(super) fn depart(&mut self) -> Self {
+        Self {
+            rings: std::mem::take(&mut self.rings),
+            current: self.current,
+            zoom: self.zoom.take(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn zooming(&self) -> bool {
+        self.zoom.is_some()
+    }
+
+    pub(super) fn settle(&mut self) {
+        if self.zoom.take().is_some() {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn has_plot(&self) -> bool {
+        self.zooming() || self.first().is_some()
+    }
+
     pub fn update(&mut self, view: &View, depth: usize) {
+        self.zoom = None;
         self.revision = self.revision.wrapping_add(1);
         self.current = view.current.id;
         self.rings.resize_with(depth, Vec::new);
@@ -157,6 +204,12 @@ impl Chart {
     }
 
     pub(super) fn animate(&mut self, m: &Motion) {
+        if let Some(zoom) = &mut self.zoom {
+            if m.phase != Phase::Still || !zoom.step() {
+                self.zoom = None;
+            }
+            self.revision = self.revision.wrapping_add(1);
+        }
         let w = m.wave();
         let cell_wave = w.phase != Phase::Still && !m.reduced();
         if self.wave == w && self.cell_wave == cell_wave {
@@ -286,13 +339,16 @@ impl Geometry {
         )
     }
 
-    fn lookup(self, chart: &Chart, x: f32, y: f32) -> Option<(Slot, f32, f32)> {
+    fn polar(self, x: f32, y: f32) -> Option<(f32, f32)> {
         let r2 = x * x + y * y;
         if r2 < self.hole * self.hole || r2 > self.radius * self.radius {
             return None;
         }
-        let r = r2.sqrt();
-        let angle = x.atan2(-y).rem_euclid(TAU);
+        Some((r2.sqrt(), x.atan2(-y).rem_euclid(TAU)))
+    }
+
+    fn lookup(self, chart: &Chart, x: f32, y: f32) -> Option<(Slot, f32, f32)> {
+        let (r, angle) = self.polar(x, y)?;
         let slot = chart.at(((r - self.hole) / self.band) as usize, angle)?;
         Some((slot, r, angle))
     }
@@ -307,6 +363,9 @@ impl Geometry {
         );
         if dx * dx + dy * dy < self.hole * self.hole {
             return Some(super::Hit::Up);
+        }
+        if let Some(zoom) = &chart.zoom {
+            return chart.find(zoom.hit(self, dx, dy)?).map(super::Hit::Arc);
         }
         self.lookup(chart, dx, dy)
             .or_else(|| self.lookup(chart, dx, dy - self.aspect * 0.25))
@@ -343,6 +402,9 @@ impl<'a> Drawing<'a> {
 
     fn sample(&self, x: f32, y: f32) -> Color {
         let g = self.geometry;
+        if let Some(zoom) = &self.chart.zoom {
+            return zoom.sample(g, x, y, self.gap, self.aa);
+        }
         let Some((slot, r, angle)) = g.lookup(self.chart, x, y) else {
             return BG;
         };
@@ -356,27 +418,13 @@ impl<'a> Drawing<'a> {
         if alpha == 0.0 {
             return BG;
         }
-        let depth = slot.ring as f32;
-        let mut strength = 1.0 / (1.0 + depth * 0.265);
-        let mut color = seg.color;
-        if let Some(active) = self.active {
-            let focus = self.chart.get(active);
-            if active == slot {
-                let rim = if g.pixel_scale > 0.0 {
-                    ((self.gap * 1.35 - edge) / self.aa + 0.5).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                color = color.mix(INK, 0.23 + rim * 0.77);
-                strength = 1.0;
-            } else if seg.start <= focus.start && seg.end >= focus.end {
-                strength = 0.98 - depth * 0.06;
-            } else if seg.family != focus.family {
-                strength *= 0.64;
-            } else {
-                strength *= 0.90;
-            }
-        }
+        let rim = if self.active == Some(slot) && g.pixel_scale > 0.0 {
+            ((self.gap * 1.35 - edge) / self.aa + 0.5).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (mut color, mut strength) =
+            seg.tone(slot.ring, self.active.map(|s| self.chart.get(s)), rim);
         let w = self.chart.wave;
         if w.phase != Phase::Still {
             let depth = (r - g.hole) / (g.radius - g.hole);
@@ -699,6 +747,8 @@ pub(super) struct Renderer {
     last: Option<(usize, Geometry, Option<Slot>, bool)>,
     blocks: Vec<(char, Color, Color)>,
     image: Image,
+    #[cfg(target_arch = "wasm32")]
+    sectors: Vec<[f32; 6]>,
 }
 
 impl Renderer {
@@ -726,6 +776,12 @@ impl Renderer {
             chart.wave.phase == Phase::Done,
         );
         let pixels = geometry.pixel_scale > 0.0;
+        #[cfg(target_arch = "wasm32")]
+        if pixels && let Some(zoom) = &chart.zoom {
+            zoom.present(geometry, &mut self.sectors);
+            self.last = None;
+            return Ok(());
+        }
         if self.last != Some(key) {
             self.clear(out)?;
             let drawing = Drawing::new(chart, geometry, active);

@@ -67,6 +67,7 @@ mod host {
         pub fn stamp(seconds: f64, buffer: *mut u8);
         pub fn reduced() -> u32;
         pub fn pixels(x: usize, y: usize, w: usize, h: usize, buf: *const u8, iw: usize, ih: usize);
+        pub fn sectors(x: usize, y: usize, w: usize, h: usize, buf: *const f32, count: usize);
         pub fn cells(ptr: *const u32, length: usize);
         pub fn error(ptr: *const u8, length: usize);
         #[cfg(feature = "local")]

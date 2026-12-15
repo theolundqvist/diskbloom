@@ -30,6 +30,9 @@ export async function loadTerminal({ pixels, cells, reduced, imports, attach }, 
     pixels(x, y, w, h, ptr, iw, ih) {
       pixels(x, y, w, h, new Uint8ClampedArray(wasm.memory.buffer, ptr, iw * ih * 4), iw, ih);
     },
+    sectors(x, y, w, h, ptr, count) {
+      pixels(x, y, w, h, new Float32Array(wasm.memory.buffer, ptr, count * 6));
+    },
     cells(ptr, length) { cells(new Uint32Array(wasm.memory.buffer, ptr, length / 4)); },
     error(ptr, length) { throw new Error(decode(ptr, length)); },
   };
@@ -98,6 +101,27 @@ function display(main, terminal, text) {
   function pixels(x, y, width, height, rgba, iw, ih) {
     clear();
     plotted = true;
+    if (rgba instanceof Float32Array) {
+      const cx = (x + width / 2) * cw, cy = (y + height / 2) * ch;
+      for (let i = 0; i < rgba.length; i += 6) {
+        const a = rgba[i] * cw, b = rgba[i + 1] * cw;
+        const span = rgba[i + 3] - rgba[i + 2];
+        const gap = Math.min(0.25 * cw / (a + b), span * 0.14);
+        const start = rgba[i + 2] - Math.PI / 2 + gap, end = rgba[i + 3] - Math.PI / 2 - gap;
+        ctx.beginPath();
+        ctx.arc(cx, cy, b, start, end);
+        ctx.arc(cx, cy, a, end, start, true);
+        ctx.closePath();
+        ctx.fillStyle = color(rgba[i + 4]);
+        ctx.fill();
+        if (rgba[i + 4] !== rgba[i + 5]) {
+          ctx.strokeStyle = color(rgba[i + 5]);
+          ctx.lineWidth = Math.min(0.16 * cw, b - a, a * span * 0.5);
+          ctx.stroke();
+        }
+      }
+      return;
+    }
     const image = new ImageData(rgba, iw, ih);
     if (width * cw === iw && height * ch === ih) {
       ctx.putImageData(image, x * cw, y * ch);

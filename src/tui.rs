@@ -585,9 +585,31 @@ impl App {
         self.hover = None;
     }
 
-    fn visit(&mut self, id: u32) -> io::Result<()> {
+    fn depart(&mut self) -> Option<(Chart, Option<Slot>)> {
+        let old = if self.motion.reduced() || self.mode == Mode::List {
+            None
+        } else {
+            let focus = self.visible_arc();
+            self.motion.phase = Phase::Still;
+            Some((self.chart.depart(), focus))
+        };
         self.close_layers();
+        old
+    }
+
+    fn navigate(&mut self, next: &mut Place, track: Option<u32>) -> io::Result<()> {
+        let from = self.depart();
+        std::mem::swap(&mut self.here, next);
+        self.load(track)?;
+        if let Some((old, focus)) = from {
+            self.chart.zoom_from(old, focus, self.visible_arc(), None);
+        }
+        Ok(())
+    }
+
+    fn visit(&mut self, id: u32) -> io::Result<()> {
         if id == self.here.query.id {
+            self.close_layers();
             return Ok(());
         }
         let mut next = Place::default();
@@ -595,11 +617,10 @@ impl App {
         next.query.depth = self.here.query.depth;
         next.query.older_than = self.here.query.older_than;
         next.query.sort.clone_from(&self.here.query.sort);
-        let old = std::mem::replace(&mut self.here, next);
-        let track = old.query.id;
-        self.back.push(old);
+        self.navigate(&mut next, Some(self.here.query.id))?;
+        self.back.push(next);
         self.future.clear();
-        self.load(Some(track))
+        Ok(())
     }
 
     fn switch_scope(&mut self, place: &mut Place) -> io::Result<()> {
@@ -612,15 +633,23 @@ impl App {
             }
         };
         let had_collector = self.deleting || !self.marks.is_empty();
-        self.close_layers();
+        let from = self.depart();
         std::mem::swap(&mut self.here, place);
         std::mem::swap(&mut self.scan, &mut scope.scan);
         std::mem::swap(&mut self.outcome, &mut scope.outcome);
         place.scope = Some(scope);
-        self.view = view;
+        let previous = std::mem::replace(&mut self.view, view);
         self.state = state;
         self.motion.phase = Phase::Still;
         self.chart.update(&self.view, self.here.query.depth);
+        if let Some((old, focus)) = from {
+            self.chart.zoom_from(
+                old,
+                focus,
+                self.visible_arc(),
+                Some((&previous, &self.view)),
+            );
+        }
         self.pulse_ids.clear();
         self.marks.clear();
         self.marks_loaded = false;
@@ -657,9 +686,7 @@ impl App {
                 return Ok(());
             }
         } else {
-            self.close_layers();
-            std::mem::swap(&mut self.here, &mut place);
-            self.load(None)?;
+            self.navigate(&mut place, None)?;
         }
         self.history_stack(!forward).push(place);
         Ok(())
@@ -1802,6 +1829,9 @@ impl Screen {
             }
             self.refresh = Instant::now() + REFRESH;
         }
+        if app.timeline.is_some() || app.review || app.popup.is_some() || app.mode == Mode::List {
+            app.chart.settle();
+        }
         let drawing = app.motion.active();
         if !drawing
             && (app.motion.phase == Phase::Cancel
@@ -1823,7 +1853,7 @@ impl Screen {
             result.until = None;
             self.dirty = true;
         }
-        if drawing && now >= app.motion.next {
+        if (drawing || app.chart.zooming()) && now >= app.motion.next {
             self.dirty = true;
         }
         if app.notice.as_ref().is_some_and(|(_, until)| now >= *until) {
@@ -1901,8 +1931,9 @@ impl Screen {
             }
             _ => None,
         };
-        let animate =
-            app.motion.active() || matches!(app.motion.phase, Phase::Cancel | Phase::Done);
+        let animate = app.chart.zooming()
+            || app.motion.active()
+            || matches!(app.motion.phase, Phase::Cancel | Phase::Done);
         [
             self.dirty.then_some(now),
             polling.then_some(self.refresh),

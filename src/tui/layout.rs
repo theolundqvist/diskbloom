@@ -243,7 +243,7 @@ impl Layout {
             return Ok(());
         }
         self.header(app, c, zones);
-        if self.chart.is_none() || app.plot_chart().first().is_none() {
+        if self.chart.is_none() || !app.plot_chart().has_plot() {
             renderer.clear(out)?;
         }
         let deleting = matches!(app.popup, Some(Popup::Delete { .. }));
@@ -498,9 +498,14 @@ impl Layout {
             ..area
         };
         let scale = if app.pixels {
+            let limit = if app.chart.zooming() && !cfg!(target_arch = "wasm32") {
+                392.0
+            } else {
+                900.0
+            };
             self.screen
                 .cell
-                .min(900.0 / (rect.w as f32).min(rect.h as f32 * self.screen.aspect))
+                .min(limit / (rect.w as f32).min(rect.h as f32 * self.screen.aspect))
         } else {
             0.0
         };
@@ -522,7 +527,7 @@ impl Layout {
             SUB
         };
         zones.plot = Some(g);
-        if chart.first().is_some() {
+        if chart.has_plot() {
             renderer.draw(c, out, chart, g, active)?;
             let side = ((g.hole - 0.4) * 2.0) as usize;
             let label = |c: &mut Canvas, y, n, s: &str, color, bold| {

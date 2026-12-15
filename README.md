@@ -4,7 +4,7 @@ See where your disk space went. The **native terminal** and **local browser** us
 
 [Try DuBurst in your browser](https://theolundqvist.github.io/duburst/) with a sample disk. Changes are simulated and reset when you reload.
 
-Hover over a ring to see a file or folder’s size and share of its parent. Click any visible folder, even several rings out, to jump straight to it. Click the center to go back up.
+Hover over a ring to see a file or folder’s size and share of its parent. Open any visible folder, even several rings out, and its slice expands into the full circle as its children take on their own colors. Click the center or press `Esc` to zoom back out, even mid-animation.
 
 ![DuBurst in a browser: exploring a project and collecting a range of folders](assets/zoom.gif)
 
