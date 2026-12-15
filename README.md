@@ -100,9 +100,9 @@ The chart and ranked list stay linked. Follow a large slice, search recursively 
 
 Collecting a folder replaces its collected children. The signed change shows how much the total changed, not how much space was freed. Reopen the same scan folder in either interface to pick up your list. Only collected paths and their file identities are saved in your private state directory.
 
-**Delete frees space.** Press `d` or choose Delete. Review the paths and current total, including any changes since the scan. Deleting a folder includes its current contents. Press Enter or choose **Delete in 3s** to confirm. Esc cancels during the countdown.
+**Delete permanently.** Press `d` or choose Delete. Review the paths and the allocated size of the items that can be removed. Press Enter or choose **Delete in 3s** to confirm. Esc cancels during the countdown.
 
-If review finds an item owned by another user, a special file such as a socket, or a mount boundary, it stops before deleting anything and shows the path. Remove the containing folder from the collector and select only the items you want to delete.
+DuBurst skips protected locations, other users’ files and folders, special files such as sockets, and mount points. In a **partial** folder it deletes eligible contents but keeps the protected items and the folders leading to them. Other selections can still be deleted. The review shows what stays and why. If nothing can be deleted, there’s no countdown. Kept and partially cleaned selections stay in the collector.
 
 **At zero, the map closes the gap and permanent deletion continues in the background.** You can keep browsing or quit. The map shows the expected result, not a promise of freed space. The free-space counter uses the disk’s actual reading, which can include unrelated changes.
 

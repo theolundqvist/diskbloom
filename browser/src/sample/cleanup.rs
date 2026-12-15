@@ -30,10 +30,18 @@ impl Preparation {
         if ids.is_empty() || ids.contains(&0) || disk.marks != ids {
             return Err(changed());
         }
-        let review = Review {
-            bytes: ids.iter().map(|&id| disk.entry(id).bytes).sum(),
+        let mut review = Review {
+            bytes: 0,
             changes: Default::default(),
+            kept: Default::default(),
+            protected: 0,
+            removing: 0,
         };
+        for &id in ids {
+            let entry = disk.entry(id);
+            review.bytes += entry.bytes;
+            review.removing += 1 + entry.files + entry.dirs;
+        }
         Ok(Self(Some(Plan {
             disk: Rc::clone(&scan.disk),
             ids: ids.to_vec(),

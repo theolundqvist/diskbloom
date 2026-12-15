@@ -57,28 +57,28 @@ impl Cache {
                 ..Self::default()
             };
         }
-        let preview = if q.timeline {
-            self.timeline
-                .get_or_insert_default()
-                .preview(index, dir, q, view, progress)
+        if q.older_than.is_some() && (q.timeline || self.timeline.is_some()) {
+            self.timeline.get_or_insert_default().preview(
+                index,
+                dir,
+                q,
+                view,
+                progress,
+                &mut self.listing,
+            );
         } else {
             self.timeline = None;
-            None
-        };
+            self.listing.fill(index, dir, q, view);
+        }
         if progress.is_some_and(|p| p.cancelled.load(std::sync::atomic::Ordering::Relaxed)) {
             return;
-        }
-        if preview.is_none() {
-            self.listing.fill(index, dir, q, view);
         }
         let bytes = view.matched_bytes.unwrap_or(view.current.bytes);
         if q.depth == 0 || bytes == 0 {
             return;
         }
         let listing = &self.listing;
-        let prefix = if let Some(roots) = &preview {
-            Some(roots.as_slice())
-        } else if let Some(age) = &listing.age {
+        let prefix = if let Some(age) = &listing.age {
             Some(age.largest.as_slice())
         } else {
             (listing.term.is_empty()
@@ -128,6 +128,9 @@ impl Listing {
                 while let Some(parent) = pending.pop() {
                     for id in parent.children() {
                         let child = index.folder(id);
+                        if child.is_some_and(|d| d.oldest >= before) {
+                            continue;
+                        }
                         if id >= self.examined
                             && index.modified(id) < before
                             && child.is_none_or(|d| age.complete && d.errors == 0)

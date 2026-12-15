@@ -275,7 +275,9 @@ fn prepare(scan: &mut Session, selected: Selection) -> io::Result<cleanup::Plan>
         }
         checked.push((entry, indexed));
     }
-    cleanup::Plan::prepare(scan.root(), checked)
+    let plan = cleanup::Plan::prepare(scan.root(), checked)?;
+    scan.call::<()>(Request::Stage(plan.projection(scan.root())))?;
+    Ok(plan)
 }
 
 pub(crate) fn worker(
@@ -330,7 +332,7 @@ pub(crate) fn worker(
             .into(),
     };
     record(&mut file, &receipt)?;
-    if let Err(e) = scan.call::<()>(Request::Hide(plan.ids.clone())) {
+    if let Err(e) = scan.call::<()>(Request::Hide) {
         file.set_len(0)?;
         return reply::<()>(input.get_mut(), Err(e));
     }

@@ -322,8 +322,9 @@ impl Browser {
         }
         self.cached_preview = None;
         match scan.timeline(query) {
-            Ok(TimelinePreview::Pending(_)) => {
-                self.poll_at = Instant::now() + Duration::from_millis(16);
+            Ok(TimelinePreview::Pending(checked)) => {
+                self.poll_at =
+                    Instant::now() + Duration::from_millis(if checked == 0 { 1 } else { 8 });
                 Ok(())
             }
             Ok(TimelinePreview::Ready(view)) => {
@@ -728,7 +729,12 @@ pub fn serve(mut scan: Session, port: u16, older_than: Option<u32>) -> io::Resul
             browser.pending = None;
         }
         let request = if browser.checking.is_some() || !browser.previews.is_empty() {
-            let Some(request) = server.recv_timeout(Duration::from_millis(16))? else {
+            let wait = if browser.previews.is_empty() {
+                Duration::from_millis(16)
+            } else {
+                browser.poll_at.saturating_duration_since(Instant::now())
+            };
+            let Some(request) = server.recv_timeout(wait)? else {
                 continue;
             };
             request

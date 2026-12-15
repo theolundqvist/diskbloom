@@ -1012,7 +1012,9 @@ impl Layout {
             let y = self.first + (i - cur.top) * step;
             let x = area.x;
             let marked = app.review || app.marks.iter().any(|e| e.id == entry.id);
-            let deleting = marked && matches!(app.motion.phase, Phase::Review | Phase::Drain);
+            let deleting = marked
+                && matches!(&app.popup, Some(Popup::Delete { plan, .. })
+                    if !plan.review.kept.contains_key(&entry.id));
             let color = if deleting {
                 RED
             } else if app.review {
@@ -1179,33 +1181,76 @@ impl Layout {
         let Some(Popup::Delete { plan, .. }) = &app.popup else {
             return;
         };
+        let review = &plan.review;
+        let summary = (review.protected != 0).then(|| {
+            let noun = if review.removing == 1 {
+                "entry"
+            } else {
+                "entries"
+            };
+            let removing = format!("{} {noun}", number(review.removing));
+            let mut kept = format!("{} protected kept", number(review.protected as u64));
+            if kept.len() > space {
+                kept = format!("{} kept", review.protected);
+            }
+            (removing, kept)
+        });
+        let pinned = summary.as_ref().map_or(0, |(removing, kept)| {
+            1 + usize::from(removing.len() + kept.len() >= space)
+        });
         let mut lines = 0;
-        let mut paths = [("", INK); 8];
-        let limit = paths.len().min(self.bottom - self.top - 2);
+        let mut paths = [("", "", INK); 8];
+        let limit = paths.len().min(self.bottom - self.top - 2 - pinned);
         for entry in &app.marks {
-            let change = plan.review.changes.get(&entry.id);
-            for (mut rest, color) in [
-                (entry.path.as_str(), INK),
-                (change.map_or("", String::as_str), GOLD),
-            ] {
+            let path = entry.path.as_str();
+            let kept = review.kept.get(&entry.id);
+            let partial = kept.and_then(|k| k.partial.as_deref());
+            let (label, color) = if partial.is_some() {
+                ("Partial ", GOLD)
+            } else if kept.is_some() {
+                ("Keep ", GOLD)
+            } else if summary.is_some() {
+                ("Delete ", INK)
+            } else {
+                ("", INK)
+            };
+            let detail = kept
+                .into_iter()
+                .flat_map(|k| k.detail.lines())
+                .enumerate()
+                .filter(|&(i, line)| i != 0 || line != path)
+                .map(|(i, line)| (line, if i == 0 { "Keep " } else { "" }, GOLD));
+            let change = review
+                .changes
+                .get(&entry.id)
+                .map(|s| (s.as_str(), "", GOLD));
+            for (mut rest, mut prefix, color) in std::iter::once((path, label, color))
+                .chain(partial.map(|s| (s, "", INK)))
+                .chain(detail)
+                .chain(change)
+            {
                 while !rest.is_empty() {
-                    let (line, more) = split_at_width(rest, space);
+                    let (line, more) = split_at_width(rest, space - prefix.len());
                     if lines < app.scroll.saturating_add(limit) {
-                        paths[lines % limit] = (line, color);
+                        paths[lines % limit] = (prefix, line, color);
                     }
                     lines += 1;
                     rest = more;
+                    prefix = "";
                 }
             }
         }
         let rows = limit.min(lines);
+        if summary.is_some() {
+            app.page = rows;
+        }
         app.scroll = app.scroll.min(lines - rows);
         let bottom = if crown {
-            self.top + rows + 1
+            self.top + pinned + rows + 1
         } else {
             self.bottom
         };
-        let head = bottom - rows - 1;
+        let head = bottom - rows - pinned - 1;
         let track = if crown { bottom + 1 } else { head - 1 };
         let fade = if on || !m.active() {
             1.0
@@ -1217,7 +1262,7 @@ impl Layout {
         } else {
             BG.mix(color, 0.072 * fade)
         };
-        c.erase(x - 1, head, area.w + 2, rows + 2, bg);
+        c.erase(x - 1, head, area.w + 2, rows + pinned + 2, bg);
         c.erase(x - 1, track, area.w + 2, 1, BG);
         if crown {
             c.erase(x - 1, self.bottom, w + 2, 1, BG);
@@ -1239,19 +1284,33 @@ impl Layout {
         };
         let title_color = BG.mix(color, 0.5 + 0.5 * fade);
         c.title(left, head, space, &title, title_color);
-        if (!on || self.chart.is_none() || app.chart.first().is_none())
-            && width(&title) + width(&total) < space
-        {
+        let show_total = !on || self.chart.is_none() || app.chart.first().is_none();
+        let fits_total = width(&title) + width(&total) < space;
+        if show_total && fits_total {
             c.right(end, head, space, &total, INK);
         }
+        if let Some((removing, kept)) = summary {
+            c.title(left, head + 1, space, &removing, INK);
+            if pinned == 1 {
+                c.right(end, head + 1, space, &kept, GOLD);
+            } else {
+                c.title(left, head + 2, space, &kept, GOLD);
+                if show_total && !fits_total && removing.len() + total.len() < space {
+                    c.right(end, head + 1, space, &total, INK);
+                }
+            }
+        }
         for i in 0..rows {
-            let (s, color) = paths[(app.scroll + i) % limit];
+            let (prefix, s, color) = paths[(app.scroll + i) % limit];
             let a = if on || !m.active() {
                 1.0
             } else {
                 ease((m.time() - 0.045 * (i + 1) as f32) / 0.15)
             };
-            c.text(left, head + 1 + i, space, s, BG.mix(color, 0.28 + 0.68 * a));
+            let y = head + pinned + 1 + i;
+            let tint = BG.mix(color, 0.28 + 0.68 * a);
+            c.title(left, y, prefix.len(), prefix, tint);
+            c.text(left + prefix.len(), y, space - prefix.len(), s, tint);
         }
         let confirm;
         let action = if on {

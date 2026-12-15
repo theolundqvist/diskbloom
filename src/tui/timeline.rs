@@ -18,6 +18,7 @@ pub(super) struct Timeline {
     pub(super) days: u32,
     typed_from: Option<u32>,
     due: Option<Instant>,
+    probes: u8,
     pub(super) pending: Option<u32>,
     applying: bool,
     watching_cleanup: bool,
@@ -52,6 +53,7 @@ impl Timeline {
         self.query.older_than = Some(days);
         self.query.timeline = true;
         self.applying = false;
+        self.probes = 0;
         self.pending = Some(0);
         if typing {
             self.due = Some(Instant::now() + Duration::from_millis(70));
@@ -81,6 +83,7 @@ impl App {
             days,
             typed_from: None,
             due: Some(Instant::now()),
+            probes: 0,
             pending: Some(0),
             applying: false,
             watching_cleanup: self.deleting,
@@ -117,8 +120,12 @@ impl App {
         let result = self.scan.timeline(&timeline.query);
         let view = match result {
             Ok(TimelinePreview::Pending(checked)) => {
-                timeline.due = Some(Instant::now() + Duration::from_millis(16));
+                let quick = timeline.probes < 8;
+                timeline.probes = timeline.probes.saturating_add(1);
+                timeline.due =
+                    Some(Instant::now() + Duration::from_millis(if quick { 1 } else { 16 }));
                 if let Some(last) = &mut timeline.pending
+                    && !quick
                     && *last != checked
                 {
                     *last = checked;
@@ -140,6 +147,7 @@ impl App {
         let timeline = self.timeline.as_mut().unwrap();
         timeline.original.get_or_insert(original);
         timeline.due = None;
+        timeline.probes = 0;
         timeline.pending = None;
         self.here.cursor = Cursor::default();
         self.arc = None;
@@ -206,6 +214,7 @@ impl App {
                     return self.apply_timeline();
                 }
                 timeline.applying = true;
+                timeline.probes = 0;
                 timeline.pending.get_or_insert(0);
                 timeline.due = Some(Instant::now());
                 return;

@@ -965,6 +965,7 @@ impl App {
         self.popup = Some(match prep.try_ready() {
             Ok(None) => return false,
             Ok(Some(plan)) => {
+                ids.retain(|id| !plan.review.kept.contains_key(id));
                 if self.view.ancestors.iter().any(|p| ids.contains(&p.id)) {
                     self.chart.highlight(&[self.view.current.id]);
                 } else {
@@ -998,22 +999,26 @@ impl App {
         if !due {
             return false;
         }
-        let Some(Popup::Delete { plan, .. }) = self.popup.take() else {
+        let Some(Popup::Delete { mut plan, .. }) = self.popup.take() else {
             unreachable!();
         };
         self.scroll = 0;
         self.motion.phase = Phase::Still;
+        let kept = std::mem::take(&mut plan.review.kept);
         match plan.start() {
             Ok(()) => {
                 self.deleting = true;
                 self.outcome = None;
-                self.marks.clear();
+                let reflow = kept.len() < self.marks.len();
+                self.marks.retain(|e| kept.contains_key(&e.id));
                 self.review_cursor = Cursor::default();
                 let arc = self.arc.take().map(|slot| self.chart.get(slot).id);
                 self.hover = None;
-                self.motion.play(Phase::Done, self.motion.amount);
-                if self.motion.active() {
-                    self.release = self.chart.prepare_reflow(&self.view);
+                if reflow {
+                    self.motion.play(Phase::Done, self.motion.amount);
+                    if self.motion.active() {
+                        self.release = self.chart.prepare_reflow(&self.view);
+                    }
                 }
                 let track = self.row(self.here.cursor.index).map(|e| e.id);
                 if let Err(error) = self.reload(track, true) {

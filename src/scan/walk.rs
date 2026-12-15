@@ -110,7 +110,15 @@ impl Pool<'_> {
             match task {
                 Job::Directory(id, parent) => match self.open(id, parent.as_deref(), &mut names) {
                     Ok(stream) => self.list(id, stream, &mut batch, &mut names),
-                    Err(_) => progress(&mut self.shared.index.write().unwrap(), id, 0, 0, 0, 1, 0),
+                    Err(_) => progress(
+                        &mut self.shared.index.write().unwrap(),
+                        id,
+                        0,
+                        0,
+                        0,
+                        1,
+                        (u64::MAX, 0),
+                    ),
                 },
                 Job::Stat(id, parent, chunk) => {
                     batch.stat(parent.as_raw_fd(), &chunk, self.mount);
@@ -211,6 +219,7 @@ impl Pool<'_> {
         let mut index = self.shared.index.write().unwrap();
         let first = index.len;
         let mut bytes = 0u64;
+        let mut oldest = u64::MAX;
         let mut modified = 0;
         let mut dirs = 0;
         for (range, mut meta) in batch.entries.drain(..) {
@@ -228,6 +237,7 @@ impl Pool<'_> {
                 meta.bytes = 0;
             }
             bytes = bytes.saturating_add(meta.bytes);
+            oldest = oldest.min(meta.modified);
             modified = modified.max(meta.modified);
             index.push(id, &names[range], &meta);
         }
@@ -240,7 +250,7 @@ impl Pool<'_> {
             ids.len() as u32 - dirs,
             dirs,
             std::mem::take(&mut batch.errors),
-            modified,
+            (oldest, modified),
         );
         drop(index);
         if dirs > 0 {
@@ -288,7 +298,7 @@ fn progress(
     files: u32,
     dirs: u32,
     errors: u64,
-    modified: u64,
+    (oldest, modified): (u64, u64),
 ) {
     let end = index.len;
     loop {
@@ -297,6 +307,7 @@ fn progress(
         dir.files += files;
         dir.dirs += dirs;
         dir.errors += errors;
+        dir.oldest = dir.oldest.min(oldest);
         dir.modified = dir.modified.max(modified);
         dir.end = end;
         if id == 0 {

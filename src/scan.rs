@@ -123,9 +123,19 @@ impl Scan {
 
     pub(crate) fn without<'a>(&self, paths: impl Iterator<Item = &'a [u8]>) -> Self {
         let mut index = self.shared.index.read().unwrap().clone();
+        let mut groups = std::collections::BTreeMap::new();
         for path in paths {
-            if let Some(id) = index.lookup(0, path) {
-                index.detach(id);
+            let mut parts = path.rsplitn(2, |&b| b == b'/');
+            let name = parts.next().unwrap();
+            let parent = parts.next().unwrap_or_default();
+            groups
+                .entry(parent)
+                .or_insert_with(HashSet::new)
+                .insert(name);
+        }
+        for (parent, names) in groups {
+            if let Some(id) = index.lookup(0, parent) {
+                index.detach(id, &names);
             }
         }
         Self {
@@ -372,6 +382,7 @@ struct Node {
 struct Folder {
     inode: u64,
     modified: u64,
+    oldest: u64,
     bytes: u64,
     errors: u64,
     first: Range<u32>,
@@ -397,29 +408,13 @@ impl Folder {
         self.children += range.end - range.start;
     }
 
-    fn detach(&mut self, id: u32) {
-        let ranges = std::iter::once(self.first.clone())
-            .chain(self.more.iter().flat_map(|ranges| ranges.iter().cloned()));
-        let mut kept = Self::default();
-        for range in ranges {
-            if range.contains(&id) {
-                kept.append(range.start..id);
-                kept.append(id + 1..range.end);
-            } else {
-                kept.append(range);
-            }
-        }
-        self.first = kept.first;
-        self.more = kept.more;
-        self.children = kept.children;
+    fn ranges(&self) -> impl Iterator<Item = Range<u32>> + '_ {
+        std::iter::once(self.first.clone())
+            .chain(self.more.iter().flat_map(|ranges| ranges.iter().cloned()))
     }
 
     fn children(&self) -> impl Iterator<Item = u32> + '_ {
-        self.first.clone().chain(
-            self.more
-                .iter()
-                .flat_map(|ranges| ranges.iter().cloned().flatten()),
-        )
+        self.ranges().flatten()
     }
 }
 
@@ -438,14 +433,41 @@ impl Index {
         id
     }
 
-    fn detach(&mut self, id: u32) {
-        let mut parent = self.node(id).parent;
-        let bytes = self.bytes(id);
-        let (files, dirs, errors) = self
-            .folder(id)
-            .map_or((1, 0, 0), |f| (f.files, f.dirs + 1, f.errors));
-        Arc::make_mut(&mut self.detached).insert(id);
-        self.folder_mut(parent).detach(id);
+    fn detach(&mut self, mut parent: u32, names: &HashSet<&[u8]>) {
+        let Some(folder) = self.folder(parent) else {
+            return;
+        };
+        let mut kept = Folder::default();
+        let mut run = 0..0;
+        let mut removed = Vec::with_capacity(names.len());
+        let (mut bytes, mut files, mut dirs, mut errors) = (0, 0, 0, 0);
+        for id in folder.children() {
+            if names.contains(self.name(id)) {
+                removed.push(id);
+                bytes += self.bytes(id);
+                if let Some(child) = self.folder(id) {
+                    files += child.files;
+                    dirs += child.dirs + 1;
+                    errors += child.errors;
+                } else {
+                    files += 1;
+                }
+            } else if run.end == id {
+                run.end += 1;
+            } else {
+                kept.append(run);
+                run = id..id + 1;
+            }
+        }
+        kept.append(run);
+        if removed.is_empty() {
+            return;
+        }
+        Arc::make_mut(&mut self.detached).extend(removed);
+        let folder = self.folder_mut(parent);
+        folder.first = kept.first;
+        folder.more = kept.more;
+        folder.children = kept.children;
         loop {
             let folder = self.folder_mut(parent);
             folder.bytes -= bytes;
@@ -496,6 +518,7 @@ impl Index {
             Arc::make_mut(self.folders.last_mut().unwrap()).push(Folder {
                 inode: meta.inode,
                 modified: meta.modified,
+                oldest: meta.modified,
                 bytes: meta.bytes,
                 ..Folder::default()
             });

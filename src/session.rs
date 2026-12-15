@@ -36,7 +36,8 @@ enum Request {
     Browse(Query),
     Timeline(Query),
     CancelTimeline,
-    Hide(Vec<u32>),
+    Stage(Vec<Vec<u8>>),
+    Hide,
     Settle(usize),
     Collect(Vec<u32>),
     Selected(Vec<u32>),
@@ -109,7 +110,7 @@ fn private_dir() -> io::Result<PathBuf> {
 
 fn endpoint(dir: &Path, root: &Path, id: (u64, u64)) -> PathBuf {
     let mut key = DefaultHasher::new();
-    const INDEX_PROTOCOL: &str = "0.8.1";
+    const INDEX_PROTOCOL: &str = "0.11.0";
     (INDEX_PROTOCOL, root, id).hash(&mut key);
     dir.join(format!("{:016x}.sock", key.finish()))
 }
@@ -371,6 +372,7 @@ fn serve(stream: UnixStream, shared: &Mutex<Store>) -> io::Result<()> {
     let Some(mut scope) = scan.scope(&relative, identity) else {
         return reply(input.get_mut(), Ok(None::<u64>));
     };
+    let mut staged = None;
     let mut handoff = None;
     let mut timeline = None;
     // Keep the cutoff stable while paging or extending a selection.
@@ -387,7 +389,15 @@ fn serve(stream: UnixStream, shared: &Mutex<Store>) -> io::Result<()> {
             }
             Request::Browse(mut q) => {
                 q.as_of = as_of;
-                reply(out, Ok(scan.visible().scoped_view(scope, &mut q)))?;
+                reply(
+                    out,
+                    Ok(timeline::browse(
+                        timeline.as_ref(),
+                        scan.visible(),
+                        scope,
+                        &mut q,
+                    )),
+                )?;
             }
             Request::Timeline(mut q) => {
                 q.as_of = as_of;
@@ -397,23 +407,28 @@ fn serve(stream: UnixStream, shared: &Mutex<Store>) -> io::Result<()> {
                 timeline = None;
                 reply(out, Ok(()))?;
             }
-            Request::Hide(ids) => {
-                if handoff.is_some() || ids.is_empty() || ids.len() > 500 || ids.contains(&0) {
+            Request::Stage(mut paths) => {
+                if staged.is_some() || handoff.is_some() || paths.is_empty() {
                     return reply::<()>(out, Err(io::Error::other("Invalid cleanup selection")));
                 }
-                let Some(entries) = scan.selected(scope, ids) else {
-                    return reply::<()>(out, Err(io::Error::other("Unknown cleanup selection")));
+                for path in &mut paths {
+                    if path
+                        .split(|&b| b == b'/')
+                        .any(|p| p.is_empty() || p == b"." || p == b"..")
+                    {
+                        return reply::<()>(out, Err(io::Error::other("Invalid cleanup path")));
+                    }
+                    if !relative.is_empty() {
+                        path.splice(..0, relative.iter().chain(b"/").copied());
+                    }
+                }
+                staged = Some(paths);
+                reply(out, Ok(()))?;
+            }
+            Request::Hide => {
+                let Some(paths) = staged.take() else {
+                    return reply::<()>(out, Err(io::Error::other("No reviewed cleanup")));
                 };
-                let base = Path::new(std::ffi::OsStr::from_bytes(&relative));
-                let paths = entries
-                    .into_iter()
-                    .map(|(_, path)| {
-                        base.join(std::ffi::OsStr::from_bytes(&path))
-                            .as_os_str()
-                            .as_bytes()
-                            .to_vec()
-                    })
-                    .collect();
                 handoff = Some(preview::Handoff::begin(shared, paths));
                 reply(out, Ok(()))?;
             }

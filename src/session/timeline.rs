@@ -2,9 +2,9 @@ use super::{Query, Request, Scan, Session, View};
 use crate::scan::{Progress, Viewer};
 use serde::{Deserialize, Serialize};
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum TimelinePreview {
@@ -28,24 +28,29 @@ impl Session {
 
 pub(super) struct Job {
     source: Arc<Scan>,
+    viewer: Arc<Mutex<Viewer>>,
     progress: Arc<Progress>,
     requests: Sender<Query>,
     results: Receiver<Option<View>>,
     running: Option<Query>,
+    ready: Option<Query>,
 }
 
 impl Job {
     fn start(source: Arc<Scan>, scope: u32) -> io::Result<Self> {
         let (requests, input) = mpsc::channel();
         let (output, results) = mpsc::channel();
-        let mut viewer = Viewer::default();
+        let viewer = Viewer::default();
         let progress = viewer.progress.clone();
+        let viewer = Arc::new(Mutex::new(viewer));
+        let worker = viewer.clone();
         let scan = source.clone();
         std::thread::Builder::new()
             .name("duburst-age".into())
             .spawn(move || {
                 while let Ok(mut q) = input.recv() {
-                    let view = scan.scoped_view_with(scope, &mut q, Some(&mut viewer));
+                    let view =
+                        scan.scoped_view_with(scope, &mut q, Some(&mut worker.lock().unwrap()));
                     if output.send(view).is_err() {
                         break;
                     }
@@ -53,10 +58,12 @@ impl Job {
             })?;
         Ok(Self {
             source,
+            viewer,
             progress,
             requests,
             results,
             running: None,
+            ready: None,
         })
     }
 
@@ -65,7 +72,7 @@ impl Job {
         if let Some(running) = &self.running {
             match self.results.try_recv() {
                 Ok(view) if running == &q => {
-                    self.running = None;
+                    self.ready = self.running.take();
                     return Ok(TimelinePreview::Ready(view.map(Box::new)));
                 }
                 Ok(_) => (),
@@ -80,9 +87,30 @@ impl Job {
         // One in flight: a changed cutoff reuses the traversal without queuing intermediate dates.
         self.progress.examined.store(0, Ordering::Relaxed);
         self.requests.send(q.clone()).map_err(|_| stopped())?;
+        self.ready = None;
         self.running = Some(q);
         Ok(TimelinePreview::Pending(0))
     }
+}
+
+pub(super) fn browse(
+    job: Option<&Job>,
+    source: Arc<Scan>,
+    scope: u32,
+    q: &mut Query,
+) -> Option<View> {
+    if let Some(job) = job
+        && let Some(ready) = &job.ready
+        && Arc::ptr_eq(&job.source, &source)
+        && ready.timeline
+        && ready.id == q.id
+        && ready.as_of == q.as_of
+        && ready.older_than == q.older_than
+        && ready.search == q.search
+    {
+        return source.scoped_view_with(scope, q, Some(&mut job.viewer.lock().unwrap()));
+    }
+    source.scoped_view(scope, q)
 }
 
 impl Drop for Job {

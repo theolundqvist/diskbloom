@@ -163,13 +163,12 @@ fn saved_paths_survive_reindex_but_not_replacement_and_clear_does_not_delete() {
 }
 
 #[test]
-fn review_names_the_protected_descendant_and_keeps_the_selection() {
+fn review_with_only_protected_contents_names_the_descendant_without_offering_deletion() {
     let tmp = tempdir().unwrap();
     let root = tmp.path().join("work");
     let archive = root.join("archive");
     let nested = archive.join("services/state");
     fs::create_dir_all(&nested).unwrap();
-    fs::write(archive.join("keep"), "untouched").unwrap();
     let socket = tmp.path().join("socket");
     let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     fs::rename(socket, nested.join("control\nsocket")).unwrap();
@@ -183,9 +182,170 @@ fn review_names_the_protected_descendant_and_keeps_the_selection() {
         "{error}"
     );
     assert_eq!(browser.request("GET", "saved", 200)[0]["name"], "archive");
+    assert!(nested.join("control\nsocket").exists());
+    assert_eq!(browser.request("GET", "cleanup", 200)["state"], "idle");
+}
+
+#[test]
+fn a_mixed_batch_removes_only_eligible_branches_and_keeps_protected_selections() {
+    use std::os::unix::net::UnixListener;
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("work");
+    let archive = root.join("archive");
+    let nested = archive.join("nested");
+    let photos = archive.join("photos");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir(&photos).unwrap();
+    let _top = UnixListener::bind(root.join("active")).unwrap();
+    let _nested = UnixListener::bind(nested.join("control\nsocket")).unwrap();
+    let _other = UnixListener::bind(archive.join("second")).unwrap();
+    fs::write(root.join("first"), [0; 8192]).unwrap();
+    fs::write(root.join("last"), []).unwrap();
+    fs::write(root.join("outside"), "not selected").unwrap();
+    fs::write(nested.join("discard"), [1; 32768]).unwrap();
+    fs::write(photos.join("large"), [2; 65536]).unwrap();
+    for n in 0..510 {
+        fs::write(archive.join(format!("extra-{n}")), []).unwrap();
+    }
+    let browser = Browser::open(&root);
+    let initial = browser.completed_view();
+    let id = |name: &str| {
+        initial["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap()["id"]
+            .to_string()
+    };
+    let ids = ["first", "active", "archive", "last"].map(id).join(",");
+    browser.request("POST", &format!("saved?ids={ids}"), 200);
+    let plan = browser.request("POST", &format!("prepare?ids={ids}"), 200);
+    let review = &plan["review"];
+    let bytes = |path: &Path| fs::metadata(path).unwrap().blocks() * 512;
+    assert_eq!(review["protected"], 3);
+    assert_eq!(review["removing"], 515);
     assert_eq!(
-        fs::read_to_string(archive.join("keep")).unwrap(),
-        "untouched"
+        review["bytes"],
+        bytes(&root.join("first"))
+            + bytes(&nested.join("discard"))
+            + bytes(&photos)
+            + bytes(&photos.join("large"))
+    );
+    assert!(
+        review["kept"][id("active")]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Unix socket")
+    );
+    assert!(
+        review["kept"][id("archive")]["partial"]
+            .as_str()
+            .unwrap()
+            .contains("513 entries")
+    );
+    assert_eq!(browser.completed_view()["total"], 5);
+    assert!(photos.exists() && root.join("first").exists());
+    let delete = browser.confirm_path(plan["ticket"].as_str().unwrap());
+    thread::sleep(Duration::from_secs(3));
+    let state_dir = fs::File::open(tmp.path().join("state/diskbloom")).unwrap();
+    state_dir.lock().unwrap();
+    browser.request("POST", &delete, 202);
+    let during = browser.request("GET", "view?sort=name", 200);
+    assert_eq!(
+        during["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["active", "archive", "outside"]
+    );
+    assert_eq!(during["current"]["files"], 4);
+    assert_eq!(during["current"]["dirs"], 2);
+    assert_eq!(browser.request("GET", "view?search=extra", 200)["total"], 0);
+    assert_eq!(
+        browser.request("GET", "view?search=control", 200)["total"],
+        1
+    );
+    drop(state_dir);
+    let receipt = browser.receipt();
+    assert_eq!(receipt["success"], true, "{receipt}");
+    assert!(
+        receipt["message"]
+            .as_str()
+            .unwrap()
+            .contains("kept 3 protected")
+    );
+    assert!(receipt["detail"].as_str().unwrap().contains("Unix socket"));
+    assert!(!root.join("first").exists() && !root.join("last").exists());
+    assert!(!photos.exists() && !nested.join("discard").exists());
+    assert!(nested.join("control\nsocket").exists() && archive.join("second").exists());
+    assert!(root.join("active").exists());
+    assert_eq!(fs::read_dir(&archive).unwrap().count(), 2);
+    assert_eq!(
+        fs::read_to_string(root.join("outside")).unwrap(),
+        "not selected"
+    );
+    let reopened = Browser::open(&root);
+    let saved = reopened.request("GET", "saved", 200);
+    assert_eq!(saved[0]["name"], "active");
+    assert_eq!(saved[1]["name"], "archive");
+    assert_eq!(saved.as_array().unwrap().len(), 2);
+    assert_eq!(reopened.receipt(), receipt);
+}
+
+#[test]
+fn changed_eligible_contents_in_a_partial_folder_still_stop_the_entire_batch() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("work");
+    let partial = root.join("mixed");
+    fs::create_dir_all(&partial).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(partial.join("service")).unwrap();
+    fs::write(root.join("first"), "must survive").unwrap();
+    fs::write(partial.join("next"), "approved").unwrap();
+    let browser = Browser::open(&root);
+    let view = browser.completed_view();
+    let ids = view["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .map(|r| r["id"].to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    browser.request("POST", &format!("saved?ids={ids}"), 200);
+    let plan = browser.request("POST", &format!("prepare?ids={ids}"), 200);
+    let delete = browser.confirm_path(plan["ticket"].as_str().unwrap());
+    fs::write(partial.join("next"), "changed after approval").unwrap();
+    thread::sleep(Duration::from_secs(3));
+    browser.request("POST", &delete, 202);
+    let receipt = browser.receipt();
+    assert_eq!(receipt["success"], false);
+    assert!(
+        receipt["detail"]
+            .as_str()
+            .unwrap()
+            .contains("changed during review")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("first")).unwrap(),
+        "must survive"
+    );
+    assert_eq!(
+        fs::read_to_string(partial.join("next")).unwrap(),
+        "changed after approval"
+    );
+    assert!(partial.join("service").exists());
+    assert_eq!(browser.request("GET", "view", 200)["total"], 2);
+    assert_eq!(
+        browser
+            .request("GET", "saved", 200)
+            .as_array()
+            .unwrap()
+            .len(),
+        2
     );
 }
 
