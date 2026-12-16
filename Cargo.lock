@@ -115,8 +115,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "duburst"
-version = "0.12.0"
+name = "dubetter"
+version = "0.13.0"
 dependencies = [
  "base64",
  "crossterm",
@@ -131,7 +131,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "duburst-browser"
+name = "dubetter-browser"
 version = "0.1.0"
 dependencies = [
  "bitflags",

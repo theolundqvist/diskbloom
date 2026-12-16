@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0d1019">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self' https://theolundqvist.github.io/duburst/demo/browser.wasm; base-uri 'none'; form-action 'none'">
-  <title>Sample disk · DuBurst</title>
-  <meta name="description" content="Explore a sample disk in DuBurst. All changes are simulated. Reload to restore the sample files.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self' https://theolundqvist.github.io/dubetter/demo/browser.wasm; base-uri 'none'; form-action 'none'">
+  <title>Sample disk · DuBetter</title>
+  <meta name="description" content="Explore a sample disk in DuBetter. All changes are simulated. Reload to restore the sample files.">
   <link rel="icon" href="../media/mark.svg">
   <link rel="preload" href="regular.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="bold.woff2" as="font" type="font/woff2" crossorigin>
@@ -17,12 +17,12 @@
   <main>
     <div id="terminal">
       <canvas aria-hidden="true"></canvas>
-      <pre id="text" tabindex="0" role="region" aria-label="DuBurst terminal. Sample files only. Press ? for help, q to quit. Shift-drag to select text."></pre>
+      <pre id="text" tabindex="0" role="region" aria-label="DuBetter terminal. Sample files only. Press ? for help, q to quit. Shift-drag to select text."></pre>
     </div>
     <div id="status" role="status" aria-atomic="true"></div>
     <input id="entry" type="text" tabindex="-1" aria-label="Find names" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" hidden>
     <div id="exit" hidden>
-      <p role="alert">DuBurst demo closed.</p>
+      <p role="alert">DuBetter demo closed.</p>
       <button type="button"><b>↵ Enter</b> Reopen demo</button>
     </div>
     <noscript>This terminal requires JavaScript and WebAssembly.</noscript>

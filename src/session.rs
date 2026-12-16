@@ -333,7 +333,7 @@ impl Store {
     fn refresh(&mut self) -> io::Result<()> {
         if self.next.is_none() && self.current.complete() {
             if self.current.scope(&[], identity(&self.root)?).is_none() {
-                return Err(io::Error::other("scan root replaced; reopen DuBurst"));
+                return Err(io::Error::other("scan root replaced; reopen DuBetter"));
             }
             let next = Arc::new(Scan::start(self.root.clone())?);
             self.previews.register(&next);

@@ -40,7 +40,7 @@ impl Motion {
             next: now,
             amount: 0,
             #[cfg(not(target_arch = "wasm32"))]
-            reduced: std::env::var_os("DUBURST_REDUCE_MOTION").is_some(),
+            reduced: std::env::var_os("DUBETTER_REDUCE_MOTION").is_some(),
             #[cfg(target_arch = "wasm32")]
             reduced: unsafe { crate::host::reduced() != 0 },
         }

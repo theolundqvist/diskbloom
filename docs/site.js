@@ -16,7 +16,7 @@ for (const step of steps) {
     const image = screenshot.querySelector('img');
     screenshot.href = image.src = `${path}.png`;
     screenshot.querySelector('source').srcset = `${path}-mobile.png`;
-    image.alt = `DuBurst in a native terminal: ${step.textContent}`;
+    image.alt = `DuBetter in a native terminal: ${step.textContent}`;
   };
 }
 

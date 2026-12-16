@@ -1,9 +1,9 @@
 [package]
-name = "duburst"
-version = "0.12.0"
+name = "dubetter"
+version = "0.13.0"
 edition = "2024"
 description = "Explore disk usage with a zoomable sunburst in your terminal or browser"
-repository = "https://github.com/theolundqvist/duburst"
+repository = "https://github.com/theolundqvist/dubetter"
 include = [
     "src/**", "tests/**", "web/**", "README.md",
     "docs/demo/app.js", "docs/demo/style.css", "docs/demo/*.woff2", "docs/demo/font-license.txt",

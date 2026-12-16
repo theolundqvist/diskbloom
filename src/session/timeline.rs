@@ -46,7 +46,7 @@ impl Job {
         let worker = viewer.clone();
         let scan = source.clone();
         std::thread::Builder::new()
-            .name("duburst-age".into())
+            .name("dubetter-age".into())
             .spawn(move || {
                 while let Ok(mut q) = input.recv() {
                     let view =

@@ -12,15 +12,15 @@ export function createRpc(key, options) {
   }
 
   function headers(post, epoch, seq) {
-    const fields = { 'X-DuBurst': '1' };
+    const fields = { 'X-DuBetter': '1' };
     if (epoch) {
-      fields['X-DuBurst-Epoch'] = epoch;
-      fields['X-DuBurst-Pinned'] = '1';
+      fields['X-DuBetter-Epoch'] = epoch;
+      fields['X-DuBetter-Pinned'] = '1';
     }
-    if (post && key) fields['X-DuBurst-Key'] = key;
+    if (post && key) fields['X-DuBetter-Key'] = key;
     if (seq) {
-      fields['X-DuBurst-Writer'] = writer;
-      fields['X-DuBurst-Revision'] = String(seq);
+      fields['X-DuBetter-Writer'] = writer;
+      fields['X-DuBetter-Revision'] = String(seq);
     }
     return fields;
   }
@@ -32,7 +32,7 @@ export function createRpc(key, options) {
       return reply.length;
     }
     if (!bytes?.length) {
-      reply = encoder.encode('Cannot reach the scan. Make sure DuBurst is still running.');
+      reply = encoder.encode('Cannot reach the scan. Make sure DuBetter is still running.');
       return -reply.length;
     }
     reply = bytes;
@@ -43,7 +43,7 @@ export function createRpc(key, options) {
     const path = text(pathPtr, pathLen);
     const seq = post && path.startsWith('saved?') ? ++revision : 0;
     const fields = headers(post, text(epochPtr, epochLen), seq);
-    if (preserve) fields['X-DuBurst-Preserve-Pending'] = '1';
+    if (preserve) fields['X-DuBetter-Preserve-Pending'] = '1';
     const xhr = new XMLHttpRequest();
     xhr.open(post ? 'POST' : 'GET', `/api/${path}`, false);
     xhr.responseType = 'arraybuffer';

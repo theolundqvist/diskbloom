@@ -298,7 +298,7 @@ impl Layout {
     }
 
     fn header(&self, app: &App, c: &mut Canvas, zones: &mut Zones) {
-        let title = "◎ duburst";
+        let title = "◎ dubetter";
         let title_width = width(title);
         let v = &app.view;
         let y = usize::from(self.spacious);
@@ -2050,7 +2050,7 @@ const HELP: &[(&str, &str)] = &[
     ),
     (
         "i  I  p",
-        "Details · current folder · containing folder in DuBurst",
+        "Details · current folder · containing folder in DuBetter",
     ),
     (
         "o",

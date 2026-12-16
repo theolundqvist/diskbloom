@@ -215,12 +215,12 @@
     ]],
     ["Releases",8,7490856,[
       ["nightly",8,7132067,[
-        ["duburst-110-arm64.tar.gz",1896,6147362],["duburst-111-arm64.tar.gz",936,5986666],["duburst-112-arm64.tar.gz",968,6174789],
-        ["duburst-113-arm64.tar.gz",576,6606023],["duburst-114-arm64.tar.gz",520,7647734],["duburst-115-arm64.tar.gz",528,5838618],
-        ["duburst-116-arm64.tar.gz",1768,7309852],["duburst-117-arm64.tar.gz",1048,6794705],["duburst-118-arm64.tar.gz",1600,7398406],
-        ["duburst-119-arm64.tar.gz",1736,6639822],["duburst-120-arm64.tar.gz",760,5999932],["duburst-121-arm64.tar.gz",1288,7485581],
-        ["duburst-122-arm64.tar.gz",496,6768636],["duburst-123-arm64.tar.gz",1600,6915959],["duburst-124-arm64.tar.gz",1408,6634225],
-        ["duburst-125-arm64.tar.gz",1280,6029159],["duburst-126-arm64.tar.gz",1576,7379985],["duburst-127-arm64.tar.gz",496,7134058]
+        ["dubetter-110-arm64.tar.gz",1896,6147362],["dubetter-111-arm64.tar.gz",936,5986666],["dubetter-112-arm64.tar.gz",968,6174789],
+        ["dubetter-113-arm64.tar.gz",576,6606023],["dubetter-114-arm64.tar.gz",520,7647734],["dubetter-115-arm64.tar.gz",528,5838618],
+        ["dubetter-116-arm64.tar.gz",1768,7309852],["dubetter-117-arm64.tar.gz",1048,6794705],["dubetter-118-arm64.tar.gz",1600,7398406],
+        ["dubetter-119-arm64.tar.gz",1736,6639822],["dubetter-120-arm64.tar.gz",760,5999932],["dubetter-121-arm64.tar.gz",1288,7485581],
+        ["dubetter-122-arm64.tar.gz",496,6768636],["dubetter-123-arm64.tar.gz",1600,6915959],["dubetter-124-arm64.tar.gz",1408,6634225],
+        ["dubetter-125-arm64.tar.gz",1280,6029159],["dubetter-126-arm64.tar.gz",1576,7379985],["dubetter-127-arm64.tar.gz",496,7134058]
       ]],
       ["stable",8,7762301,[
         ["paseo-macos-arm64 (1).zip",2536,6791910],["paseo-macos-arm64 (10).zip",4312,7258359],["paseo-macos-arm64 (11).zip",3856,7277415],
@@ -521,7 +521,7 @@
     ]]
   ]],
   ["dev",8,1269356,[
-    ["duburst",8,22955485,[
+    ["dubetter",8,22955485,[
       ["assets",8,22212644,[
         ["browser.png",880,23906485],["collect.png",2144,23640036],["demo.png",768,22352431],
         ["explore.png",1632,22237167],["filter.png",544,22693670],["keyboard.png",2600,22875077],
@@ -543,7 +543,7 @@
       ]],
       ["target",8,22692614,[
         ["debug",8,23080883,[
-          ["duburst",1552,23815908],["libbase64-f6af3ea40857.rlib",472,23839096],["libbitflags-26762f504045.rlib",1688,23179357],
+          ["dubetter",1552,23815908],["libbase64-f6af3ea40857.rlib",472,23839096],["libbitflags-26762f504045.rlib",1688,23179357],
           ["libcfg_if-e901680c6f6a.rlib",1520,22328914],["libcrossterm-c2d1276982f3.rlib",560,23130197],["liberrno-b8ce66155d2c.rlib",1040,23606456],
           ["libfastrand-fe66132f4a66.rlib",912,23367999],["libgetrandom-76527d341484.rlib",1632,23552411],["libitoa-f34e11190c5c.rlib",1000,23748462],
           ["liblibc-a4009ad0089c.rlib",344,23014310],["liblog-55795179475e.rlib",424,22454099],["libmemchr-a46869e463ac.rlib",880,23581400],
@@ -555,7 +555,7 @@
           ["libtempfile-f3dc28f48bcb.rlib",344,23034277],["libtiny_http-08bc1c9183d6.rlib",1112,22609033],["libunicode_width-8a6686410b28.rlib",1448,23483321]
         ]],
         ["release",8,22892221,[
-          ["duburst",2376,22395222],["libbase64-7ba45cb7b658.rlib",5360,22447691],["libcrossterm-8e3a31cc3021.rlib",2328,23261759],
+          ["dubetter",2376,22395222],["libbase64-7ba45cb7b658.rlib",5360,22447691],["libcrossterm-8e3a31cc3021.rlib",2328,23261759],
           ["liblibc-a154b4bf84ac.rlib",2512,22861763],["libpng-b842f6160dfb.rlib",6248,23443924],["libquote-6758aefd1d43.rlib",3304,23725135],
           ["libserde-50d555063efd.rlib",9880,23966943],["libserde_json-84b8c0ec4f1d.rlib",7624,23766406],["libsyn-6b32d9c95569.rlib",3864,22566909],
           ["libtiny_http-f223d4beb502.rlib",968,23169363],["libunicode_width-aa08aaaa5dbb.rlib",4688,23148156]

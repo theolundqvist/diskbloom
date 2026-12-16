@@ -6,9 +6,9 @@ export RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$PWD=."
 build() {
     output=$1
     shift
-    cargo build --locked -p duburst-browser --target-dir target \
+    cargo build --locked -p dubetter-browser --target-dir target \
         --target wasm32-unknown-unknown --profile browser "$@"
-    cp target/wasm32-unknown-unknown/browser/duburst_browser.wasm "$output"
+    cp target/wasm32-unknown-unknown/browser/dubetter_browser.wasm "$output"
 }
 
 build docs/demo/browser.wasm

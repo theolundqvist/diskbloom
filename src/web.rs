@@ -163,8 +163,8 @@ fn value<'a>(request: &'a Request, key: &'static str) -> Option<&'a str> {
 
 fn revision(request: &Request) -> Result<Option<(&str, u64)>, ()> {
     match (
-        value(request, "X-DuBurst-Writer"),
-        value(request, "X-DuBurst-Revision"),
+        value(request, "X-DuBetter-Writer"),
+        value(request, "X-DuBetter-Revision"),
     ) {
         (None, None) => Ok(None),
         (Some(writer), Some(seq))
@@ -217,7 +217,7 @@ impl Browser {
         if state == State::Updated {
             if self.busy() {
                 state = State::Refreshing;
-            } else if value(&request, "X-DuBurst-Epoch").is_none() {
+            } else if value(&request, "X-DuBetter-Epoch").is_none() {
                 state = self.latest(scan)?;
             }
         }
@@ -396,14 +396,15 @@ fn handle(
             && get("Origin").is_none_or(|origin| origin.strip_prefix("http://") == Some(host))
     });
     if !local {
-        return fail(request, 403, "Open the local DuBurst address");
+        return fail(request, 403, "Open the local DuBetter address");
     }
     let url = request.url();
     if url.len() > 8192 {
         return fail(request, 414, "Query too long");
     }
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
-    if path == "/api/cleanup" && request.method() == &Method::Get && get("X-DuBurst") == Some("1") {
+    if path == "/api/cleanup" && request.method() == &Method::Get && get("X-DuBetter") == Some("1")
+    {
         let status = scan.cleanup_status()?;
         if matches!(status, Status::Running) {
             browser.running = true;
@@ -413,7 +414,7 @@ fn handle(
         }
         return json(request, &status);
     }
-    if path == "/api/status" && request.method() == &Method::Get && get("X-DuBurst") == Some("1") {
+    if path == "/api/status" && request.method() == &Method::Get && get("X-DuBetter") == Some("1") {
         if !query.is_empty() {
             return fail(request, 400, "Unexpected query");
         }
@@ -421,7 +422,7 @@ fn handle(
     }
     // Keep the map pinned through receipt acknowledgement; the UI rebinds after reflow.
     let pinned = path == "/api/refresh"
-        || (get("X-DuBurst-Pinned") == Some("1") && get("X-DuBurst-Epoch").is_some());
+        || (get("X-DuBetter-Pinned") == Some("1") && get("X-DuBetter-Epoch").is_some());
     if browser.refreshing && !browser.busy() && path.starts_with("/api/") && !pinned {
         match scan.status()? {
             State::Updated => {
@@ -437,7 +438,7 @@ fn handle(
             path,
             "/api/view" | "/api/saved" | "/api/collect" | "/api/lookup"
         )
-        && get("X-DuBurst-Epoch").is_some_and(|e| e != epoch)
+        && get("X-DuBetter-Epoch").is_some_and(|e| e != epoch)
     {
         return fail(request, 409, "Reload the explorer to use the current index");
     }
@@ -454,11 +455,11 @@ fn handle(
                 | "/api/reveal"
         )
     {
-        if get("X-DuBurst") != Some("1")
-            || get("X-DuBurst-Key") != Some(&browser.key)
+        if get("X-DuBetter") != Some("1")
+            || get("X-DuBetter-Key") != Some(&browser.key)
             || get("Origin").is_none()
         {
-            return fail(request, 403, "Open the full URL printed by DuBurst");
+            return fail(request, 403, "Open the full URL printed by DuBetter");
         }
         if request.body_length().unwrap_or(0) != 0 || get("Transfer-Encoding").is_some() {
             return fail(request, 400, "Unexpected request body");
@@ -470,7 +471,7 @@ fn handle(
             scan.ack_cleanup(&input.ticket)?;
             return json(request, &serde_json::json!({}));
         }
-        if get("X-DuBurst-Epoch") != Some(epoch.as_str()) {
+        if get("X-DuBetter-Epoch") != Some(epoch.as_str()) {
             return fail(request, 409, "Reload the explorer to use the current index");
         }
         if path == "/api/reveal" {
@@ -573,7 +574,7 @@ fn handle(
             browser.checking = Some((request, checking));
             return Ok(());
         }
-        let saved = match get("X-DuBurst-Preserve-Pending") {
+        let saved = match get("X-DuBetter-Preserve-Pending") {
             Some("1") => scan.save_visible(ids),
             None => scan.save(ids),
             _ => return fail(request, 400, "Invalid collector action"),
@@ -636,7 +637,7 @@ fn handle(
             include_bytes!("../web/browser.wasm"),
         ),
         "/favicon.ico" => send(request, 204, "image/x-icon", &[]),
-        _ if get("X-DuBurst") != Some("1") => fail(request, 403, "Use the local explorer"),
+        _ if get("X-DuBetter") != Some("1") => fail(request, 403, "Use the local explorer"),
         "/api/resolve" => {
             let Ok(location) = serde_urlencoded::from_str::<Location>(query) else {
                 return fail(request, 400, "Expected a folder in this map");
@@ -647,7 +648,7 @@ fn handle(
             }
         }
         "/api/lookup" => {
-            if get("X-DuBurst-Epoch") != Some(epoch.as_str()) {
+            if get("X-DuBetter-Epoch") != Some(epoch.as_str()) {
                 return fail(request, 409, "Reload the explorer to use the current index");
             }
             let Some(paths) = lookup(query) else {
@@ -667,7 +668,7 @@ fn handle(
             if !q.valid() {
                 return fail(request, 400, "Invalid page, depth, sort or age in days");
             }
-            if q.timeline || get("X-DuBurst-Writer").is_some() {
+            if q.timeline || get("X-DuBetter-Writer").is_some() {
                 return browser.preview(scan, request, Some(q));
             }
             browser.view(request, scan.view(&q)?.as_ref())
@@ -692,7 +693,7 @@ fn report(result: io::Result<()>) {
             io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
         )
     {
-        eprintln!("duburst: {e}");
+        eprintln!("dubetter: {e}");
     }
 }
 
@@ -715,7 +716,7 @@ pub fn serve(mut scan: Session, port: u16, older_than: Option<u32>) -> io::Resul
     };
     let filter = older_than.map_or_else(String::new, |days| format!("?older_than={days}"));
     println!(
-        "DuBurst  http://{addr}/{filter}#key={}  ·  Keep this link private  ·  Press Ctrl-C to stop",
+        "DuBetter  http://{addr}/{filter}#key={}  ·  Keep this link private  ·  Press Ctrl-C to stop",
         browser.key
     );
     loop {

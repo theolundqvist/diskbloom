@@ -20,14 +20,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-const HELP: &str = "DuBurst — explore disk usage and reclaim space
+const HELP: &str = "DuBetter — explore disk usage and reclaim space
 
-Usage: duburst [--older-than DAYS] [--fresh] [DIRECTORY]
-       duburst --web [--port PORT] [--older-than DAYS] [--fresh] [DIRECTORY]
-       duburst inspect [DIRECTORY] [OPTIONS]
-       duburst search TEXT [DIRECTORY] [OPTIONS]
-       duburst status [DIRECTORY]
-       duburst index [DIRECTORY]
+Usage: dubetter [--older-than DAYS] [--fresh] [DIRECTORY]
+       dubetter --web [--port PORT] [--older-than DAYS] [--fresh] [DIRECTORY]
+       dubetter inspect [DIRECTORY] [OPTIONS]
+       dubetter search TEXT [DIRECTORY] [OPTIONS]
+       dubetter status [DIRECTORY]
+       dubetter index [DIRECTORY]
 
   inspect         JSON: direct children, largest first
   search          JSON: recursive name matches in this directory
@@ -80,7 +80,7 @@ fn agent(root: &Path, mode: Mode, q: Query, fresh: bool) -> io::Result<()> {
     let mut state = session.status()?;
     if mode == Mode::Index {
         println!(
-            "DuBurst  {}  ·  Press Ctrl-C to release the index",
+            "DuBetter  {}  ·  Press Ctrl-C to release the index",
             root.display()
         );
         loop {
@@ -182,7 +182,7 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
                 return Ok(());
             }
             Some("-V" | "--version") => {
-                println!("duburst {}", env!("CARGO_PKG_VERSION"));
+                println!("dubetter {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             Some("--") => options = false,
@@ -279,7 +279,7 @@ fn main() -> ExitCode {
             if machine {
                 eprintln!("{}", serde_json::json!({"error": error}));
             } else {
-                eprintln!("duburst: {error}");
+                eprintln!("dubetter: {error}");
             }
             ExitCode::FAILURE
         }
